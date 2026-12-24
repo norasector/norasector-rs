@@ -1,0 +1,28 @@
+#!/bin/sh
+# Exercise the real scanner in its own Docker project with throwaway credentials.
+set -eu
+cd "$(dirname "$0")/.."
+run_id=$(python3 -c 'import secrets; print(secrets.token_hex(6))')
+export IMAGE_TAG="integration" HTTP_PORT=18090 AUDIO_PORT=18642 ICE_PORT=18181
+export REGION_DIR=./config/example BIND_IP=127.0.0.1 ADVERTISE_IP=127.0.0.1
+export ADMIN_KEY=test-admin RECORDING_KEY=test-recorder POSTGRES_PASSWORD=localdev
+export COMPOSE_PROFILES=
+# Exercise IPv4 clients on the same dual-stack socket used by split deployments.
+export ADVERTISE_IPV6=2001:db8::1
+compose() {
+    docker compose --env-file /dev/null -p "norasector-integration-$run_id" \
+        -f docker-compose.yml -f compose.dev.yml "$@"
+}
+cleanup() {
+    compose down --volumes --remove-orphans
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+make build
+compose up --build -d
+curl -fsS --retry 25 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
+python3 tests/api.py
+python3 tests/workers.py
+node web/tests/backend.mjs
+NORASECTOR_API_KEY="$RECORDING_KEY" cargo test --locked --manifest-path turbine/Cargo.toml \
+    --test receiver upload_to_home -- --ignored

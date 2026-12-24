@@ -1,0 +1,113 @@
+# A single Rust process serves the UI, REST, tuner and ingester.
+x-image: &image
+  image: norasector:${IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  volumes:
+    - ${REGION_DIR:-./config/example}:/app/region:ro
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: norasector
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdev}
+    volumes:
+      - db17:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U norasector"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  flyway:
+    image: flyway/flyway:11
+    command: migrate
+    environment:
+      FLYWAY_URL: jdbc:postgresql://postgres:5432/norasector
+      FLYWAY_USER: norasector
+      FLYWAY_PASSWORD: ${POSTGRES_PASSWORD:-localdev}
+    volumes:
+      - ./migrations:/flyway/sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  redis:
+    image: redis:6.2
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  scanner:
+    <<: *image
+    volumes:
+      - ${REGION_DIR:-./config/example}:/app/region:ro
+      - recordings:/data
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${HTTP_PORT:-8090}:8090"
+      - "${BIND_IP:-127.0.0.1}:${AUDIO_PORT:-8642}:8642/udp"
+      - "${BIND_IP:-127.0.0.1}:${ICE_PORT:-8181}:${ICE_PORT:-8181}/udp"
+    environment:
+      APP_MODE: home
+      CONFIG_DIR: region
+      REDISHOST: redis:6379
+      DATABASE_URL: postgres://norasector:${POSTGRES_PASSWORD:-localdev}@postgres/norasector?sslmode=disable
+      ADMIN_KEY: ${ADMIN_KEY:-}
+      RECORDING_KEY: ${RECORDING_KEY:-}
+      EXTERNALIP: ${ADVERTISE_IP:-127.0.0.1}
+      EXTERNALIPV6: ${ADVERTISE_IPV6:-}
+      UDPMUXPORT: ${ICE_PORT:-8181}
+    depends_on:
+      flyway:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+  adsb:
+    <<: *image
+    profiles: [adsb]
+    environment:
+      APP_MODE: adsb
+      REDISHOST: redis:6379
+      CONFIG_DIR: region
+      POLL_INTERVAL: "10"
+    depends_on: [redis]
+  scraper:
+    <<: *image
+    profiles: [seattle]
+    environment:
+      APP_MODE: scraper
+      REDISHOST: redis:6379
+      CONFIG_DIR: region
+    depends_on: [redis]
+  summarizer: &llm
+    <<: *image
+    profiles: [summarizer]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment: &llm-env
+      APP_MODE: summarizer
+      API_URL: http://scanner:8090
+      CONFIG_DIR: region
+      API_KEY: ${RECORDING_KEY:-}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1:8b-instruct-q3_K_M}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      CLAUDE_API_KEY: ${CLAUDE_API_KEY:-}
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-haiku-4-5-20251001}
+    depends_on: [scanner]
+  analyzer:
+    <<: *llm
+    profiles: [analyzer]
+    environment:
+      <<: *llm-env
+      APP_MODE: analyzer
+      API_KEY: ${ADMIN_KEY:-}
+      SRC_ID_FILTER: ${SRC_ID_FILTER:-}
+      MIN_RECORDINGS: ${MIN_RECORDINGS:-20}
+      BATCH_SIZE: ${BATCH_SIZE:-20}
+      ANALYZER_INTERVAL: ${ANALYZER_INTERVAL:-3600}
+
+volumes:
+  db17:
+  recordings:

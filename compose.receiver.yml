@@ -1,0 +1,18 @@
+# Linux only. Map just the selected SDR. USB_DEVICE is its /dev/bus/usb path.
+services:
+  turbine:
+    build: ./turbine
+    command: ["--home"]
+    devices:
+      - "${USB_DEVICE:?choose the USB device}:${USB_DEVICE}"
+    environment:
+      SCANNER_HOST: scanner
+      SCANNER_SYSTEMS: ${SCANNER_SYSTEMS:?run via ./setup}
+      NORASECTOR_API_KEY: ${RECORDING_KEY:?set RECORDING_KEY}
+    volumes:
+      - ${RECEIVER_FILE:?choose the receiver YAML}:/receiver/turbine.yaml:ro
+      - spool:/receiver/spool
+    depends_on: [scanner]
+    restart: unless-stopped
+volumes:
+  spool:

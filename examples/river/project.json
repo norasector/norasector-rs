@@ -1,0 +1,24 @@
+{
+  "region": {
+    "name": "River County",
+    "center": [44.97, -93.27],
+    "zoom": 12,
+    "presets": [
+      {"name":"dispatch","label":"River County","description":"Police and fire dispatch","tgids":{"42":[101,102,103]}}
+    ]
+  },
+  "systems": [
+    {"id":42, "name":"River P25", "csv":"channels.csv"}
+  ],
+  "maps": [
+    {
+      "system": 42,
+      "layer": "police",
+      "department": "River Police",
+      "file": "beats.geojson",
+      "name": "beat",
+      "match": "precinct",
+      "tgids": {"North":[101,103], "South":[102,103]}
+    }
+  ]
+}

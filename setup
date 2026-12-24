@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Configure and start NoraSector on this computer. No Python packages required."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from tools.region import build, load, write
+
+ROOT = Path(__file__).resolve().parent
+HOME = ROOT / "local"
+STATE = HOME / "setup.json"
+ENV = HOME / "home.env"
+
+
+def run(*cmd, **kwargs):
+    subprocess.run(cmd, cwd=ROOT, check=True, **kwargs)
+
+
+def keys():
+    if not ENV.exists():
+        with ENV.open("x") as stream:
+            for name in ["POSTGRES_PASSWORD", "ADMIN_KEY", "RECORDING_KEY"]:
+                print(f"{name}={secrets.token_hex(32)}", file=stream)
+    settings = dict(line.split("=", 1) for line in ENV.read_text().splitlines()
+                    if "=" in line and not line.startswith("#"))
+    for name in ["POSTGRES_PASSWORD", "ADMIN_KEY", "RECORDING_KEY"]:
+        if not settings.get(name):
+            raise ValueError(f"Missing {name} in {ENV}")
+    return settings
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--project", type=Path, help="Import a local project.json, CSV and map files")
+    source.add_argument("--region", type=Path, help="Use an existing catalog directory")
+    parser.add_argument("--receiver", type=Path, help="Build and run Rust Turbine with this radio YAML")
+    parser.add_argument("--usb-device", type=Path, help="Linux only, run the receiver in Docker with this USB device")
+    parser.add_argument("--stop", action="store_true", help="Stop the home stack without deleting data")
+    parser.add_argument("--check", action="store_true", help="Validate the region without starting services")
+    parser.add_argument("--no-build", action="store_true", help="Use an existing local scanner image")
+    args = parser.parse_args()
+    os.umask(0o077)
+    HOME.mkdir(exist_ok=True)
+    config = load(STATE) if STATE.exists() else {}
+    if not shutil.which("docker"):
+        parser.error("Install Docker with Compose v2 and start its engine first")
+    run("docker", "compose", "version")
+    run("docker", "info", "--format", "{{.ServerVersion}}")
+    compose = ["docker", "compose", "--env-file", str(ENV), "-p",
+               os.environ.get("COMPOSE_PROJECT_NAME", "norasector-home"), "-f", "docker-compose.yml"]
+    if args.stop:
+        if ENV.exists():
+            run(*compose, "down", "--remove-orphans")
+        return
+    credentials = keys()
+    default = ROOT / "site" / "catalog"
+    if not default.exists():
+        default = ROOT / "config" / "example"
+    region = args.region or Path(config.get("region", default))
+    if args.project:
+        # Never overwrite an edited catalog, even on a failed refresh.
+        region = Path(tempfile.mkdtemp(prefix="import-", dir=HOME)) / "region"
+        build(args.project.resolve(), region)
+        # The mount is read-only for the non-root container user. Its private
+        # parent keeps these files inaccessible to other host accounts.
+        region.chmod(0o755)
+        for file in region.iterdir():
+            file.chmod(0o644)
+    region = region.resolve(strict=True)
+    for file in ["systems.json", "region.json"]:
+        if not (region / file).is_file():
+            parser.error(f"Missing {region / file}")
+    systems = ",".join(str(s["id"]) for s in load(region / "systems.json"))
+    env = {**os.environ, **credentials, "REGION_DIR": str(region), "SCANNER_SYSTEMS": systems}
+    if args.usb_device:
+        if not sys.platform.startswith("linux") or not args.receiver:
+            parser.error("--usb-device requires Linux and --receiver")
+        usb = args.usb_device.resolve(strict=True)
+        if not usb.is_char_device() or not str(usb).startswith("/dev/bus/usb/"):
+            parser.error("Choose one SDR under /dev/bus/usb")
+        env.update(USB_DEVICE=str(usb), RECEIVER_FILE=str(args.receiver.resolve(strict=True)))
+        compose.extend(["-f", "compose.receiver.yml"])
+    if not args.no_build:
+        run(*compose, "build", "scanner", env=env)
+    run(*compose, "run", "--rm", "--no-deps", "scanner", "check", env=env)
+    if args.check:
+        return
+    if args.receiver and not args.usb_device:
+        args.receiver = args.receiver.resolve(strict=True)
+        run("cargo", "build", "--locked", "--release", "--manifest-path", "turbine/Cargo.toml")
+    # Recreate so changed bind-mounted catalog contents take effect, even at the same path.
+    run(*compose, "up", "-d", "--no-build", "postgres", "redis", "flyway", env=env)
+    run(*compose, "wait", "flyway", env=env)
+    run(*compose, "up", "-d", "--no-build", "--no-deps", "--force-recreate", "scanner", env=env)
+    url = "http://" + env.get("BIND_IP", "127.0.0.1") + ":" + env.get("HTTP_PORT", "8090")
+    for _ in range(60):
+        try:
+            with urlopen(url + "/healthz", timeout=2) as response:
+                if json.load(response)["ok"]:
+                    break
+        except (URLError, OSError, ValueError):
+            time.sleep(1)
+    else:
+        run(*compose, "logs", "--tail", "30", "scanner", env=env)
+        raise RuntimeError("The scanner did not pass its health check")
+    write(STATE, {"region": str(region)})
+    print(f"Open {url}   •   Catalog at {region}", flush=True)
+    print(f"Local credentials are in {ENV}. Keep this file private.", flush=True)
+    if args.usb_device:
+        run(*compose, "up", "-d", "--build", "--no-deps", "turbine", env=env)
+    elif args.receiver:
+        os.chdir(HOME)
+        exe = ROOT / "turbine" / "target" / "release" / "turbine"
+        os.execve(exe, [str(exe), "--home", "--config", str(args.receiver)],
+                  dict(os.environ, SCANNER_SYSTEMS=systems, SCANNER_HOST=env.get("BIND_IP", "127.0.0.1"),
+                       HTTP_PORT=env.get("HTTP_PORT", "8090"), AUDIO_PORT=env.get("AUDIO_PORT", "8642"),
+                       NORASECTOR_API_KEY=credentials["RECORDING_KEY"]))
+    else:
+        print(f"Waiting for a receiver on UDP {env.get('AUDIO_PORT','8642')}. "
+              "Use ./setup --receiver path/to/radio.yaml to start Turbine.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, csv.Error, subprocess.CalledProcessError) as error:
+        sys.exit(f"Setup failed. {error}")

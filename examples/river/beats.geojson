@@ -1,0 +1,15 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {"beat": "N1", "precinct": "North", "sector": "Riverfront"},
+      "geometry": {"type":"Polygon","coordinates":[[[-93.3,44.97],[-93.24,44.97],[-93.24,45],[-93.3,45],[-93.3,44.97]]]}
+    },
+    {
+      "type": "Feature",
+      "properties": {"beat": "S1", "precinct": "South", "sector": "Downtown"},
+      "geometry": {"type":"Polygon","coordinates":[[[-93.3,44.94],[-93.24,44.94],[-93.24,44.97],[-93.3,44.97],[-93.3,44.94]]]}
+    }
+  ]
+}

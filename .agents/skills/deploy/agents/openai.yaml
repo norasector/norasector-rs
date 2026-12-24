@@ -1,0 +1,5 @@
+interface:
+  display_name: "Deploy NoraSector"
+  short_description: "Deploy a selected Fly service with private site settings"
+policy:
+  allow_implicit_invocation: false

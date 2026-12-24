@@ -1,0 +1,27 @@
+{
+  "name": "River County",
+  "center": [
+    44.97,
+    -93.27
+  ],
+  "zoom": 12,
+  "presets": [
+    {
+      "name": "dispatch",
+      "label": "River County",
+      "description": "Police and fire dispatch",
+      "tgids": {
+        "42": [
+          101,
+          102,
+          103
+        ]
+      }
+    }
+  ],
+  "layers": {
+    "42": [
+      "police"
+    ]
+  }
+}

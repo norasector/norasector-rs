@@ -1,0 +1,54 @@
+[
+  {
+    "id": 42,
+    "name": "River P25",
+    "departments": {
+      "River Police": {
+        "name": "River Police",
+        "channels": [
+          {
+            "tgid": 101,
+            "name": "North dispatch",
+            "short_name": "RV North",
+            "channel_type": "digital",
+            "analog": false,
+            "tag": "Law Dispatch",
+            "encrypted": false
+          },
+          {
+            "tgid": 102,
+            "name": "South dispatch",
+            "short_name": "RV South",
+            "channel_type": "digital",
+            "analog": false,
+            "tag": "Law Dispatch",
+            "encrypted": false
+          },
+          {
+            "tgid": 104,
+            "name": "Encrypted tactical",
+            "short_name": "RV Secure",
+            "channel_type": "encrypted",
+            "analog": false,
+            "tag": "Law Tac",
+            "encrypted": true
+          }
+        ]
+      },
+      "River Fire": {
+        "name": "River Fire",
+        "channels": [
+          {
+            "tgid": 103,
+            "name": "Fire dispatch",
+            "short_name": "RV Fire",
+            "channel_type": "digital",
+            "analog": false,
+            "tag": "Fire Dispatch",
+            "encrypted": false
+          }
+        ]
+      }
+    }
+  }
+]

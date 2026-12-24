@@ -1,0 +1,87 @@
+{
+  "name": "River County",
+  "type": "police",
+  "departments": {
+    "River Police": {
+      "name": "River Police",
+      "zones": [
+        {
+          "name": "N1",
+          "system_id": 42,
+          "tgids": [
+            101,
+            103
+          ],
+          "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  -93.3,
+                  44.97
+                ],
+                [
+                  -93.24,
+                  44.97
+                ],
+                [
+                  -93.24,
+                  45
+                ],
+                [
+                  -93.3,
+                  45
+                ],
+                [
+                  -93.3,
+                  44.97
+                ]
+              ]
+            ]
+          },
+          "beat": "N1",
+          "sector": "Riverfront",
+          "precinct": "North"
+        },
+        {
+          "name": "S1",
+          "system_id": 42,
+          "tgids": [
+            102,
+            103
+          ],
+          "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+              [
+                [
+                  -93.3,
+                  44.94
+                ],
+                [
+                  -93.24,
+                  44.94
+                ],
+                [
+                  -93.24,
+                  44.97
+                ],
+                [
+                  -93.3,
+                  44.97
+                ],
+                [
+                  -93.3,
+                  44.94
+                ]
+              ]
+            ]
+          },
+          "beat": "S1",
+          "sector": "Downtown",
+          "precinct": "South"
+        }
+      ]
+    }
+  }
+}

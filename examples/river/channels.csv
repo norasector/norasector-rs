@@ -1,0 +1,5 @@
+Decimal,Alpha Tag,Mode,Description,Tag,Category
+101,RV North,D,North dispatch,Law Dispatch,River Police
+102,RV South,D,South dispatch,Law Dispatch,River Police
+103,RV Fire,T,Fire dispatch,Fire Dispatch,River Fire
+104,RV Secure,DE,Encrypted tactical,Law Tac,River Police

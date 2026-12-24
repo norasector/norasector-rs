@@ -1,0 +1,25 @@
+[package]
+name = "turbine"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Wideband P25 receiver and NoraSector Opus streamer"
+
+[dependencies]
+anyhow = "1"
+curl = "0.4"
+ctrlc = { version = "3", features = ["termination"] }
+num-complex = "0.4"
+prost = "0.14"
+prost-types = "0.14"
+rayon = "1"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

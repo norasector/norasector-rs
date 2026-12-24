@@ -1,0 +1,187 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+static DEBUG: AtomicBool = AtomicBool::new(false);
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        if crate::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($arg)*);
+        }
+    };
+}
+mod audio;
+mod config;
+mod p25;
+use audio::{Audio, Resampler};
+/// A system owns all protocol-specific state. The input loop shares one
+/// signed IQ buffer across systems and fans their tagged PCM out to sinks.
+trait RadioSystem: Send {
+    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>);
+    fn report(&self);
+}
+
+mod input;
+mod metrics;
+mod record;
+mod stream;
+use anyhow::{Context, Result, bail};
+use config::Config;
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    thread,
+};
+static STOP: AtomicBool = AtomicBool::new(false);
+
+struct Output {
+    tx: SyncSender<Arc<Audio>>,
+    handle: thread::JoinHandle<Result<()>>,
+    dropped: u64,
+}
+impl Output {
+    fn spawn(
+        name: &str,
+        capacity: usize,
+        worker: impl FnOnce(mpsc::Receiver<Arc<Audio>>) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let result = worker(rx);
+            if result.is_err() {
+                STOP.store(true, Ordering::Relaxed);
+            }
+            result
+        })?;
+        Ok(Self {
+            tx,
+            handle,
+            dropped: 0,
+        })
+    }
+    fn send(&mut self, a: &Arc<Audio>) -> Result<()> {
+        match self.tx.try_send(a.clone()) {
+            Ok(()) => (),
+            Err(TrySendError::Full(_)) => self.dropped += 1,
+            Err(TrySendError::Disconnected(_)) => bail!("output stopped"),
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<()> {
+        drop(self.tx);
+        eprintln!(
+            "{} dropped={}",
+            self.handle.thread().name().unwrap_or("output"),
+            self.dropped
+        );
+        self.handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("output panicked"))?
+    }
+}
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let mut path = "turbine.yaml".to_string();
+    let mut capture = None;
+    let mut home = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-config" | "--config" => path = args.next().context("missing YAML path")?,
+            "--home" => home = true,
+            "-debug" | "--debug" => DEBUG.store(true, Ordering::Relaxed),
+            "--capture" => capture = Some(PathBuf::from(args.next().context("missing IQ path")?)),
+            "-h" | "--help" | "-help" => {
+                println!("turbine [-config turbine.yaml] [-debug] [--home] [--capture new.cs8]");
+                return Ok(());
+            }
+            _ if arg.starts_with("-config=") || arg.starts_with("--config=") => {
+                path = arg.split_once('=').unwrap().1.into()
+            }
+            _ => bail!("unknown argument: {arg}"),
+        }
+    }
+    let mut cfg =
+        Config::parse(&fs::read_to_string(&path).with_context(|| format!("reading {path}"))?)?;
+    if home {
+        cfg.use_home_outputs()?;
+    }
+    let (metrics, writer) = metrics::Metrics::start(&cfg.influxdb)?;
+    let mut systems: Vec<Box<dyn RadioSystem>> = vec![];
+    for s in &cfg.systems {
+        match s.system_type.as_str() {
+            "p25" => systems.push(Box::new(p25::Receiver::new(cfg.band(), s, metrics.clone()))),
+            other => bail!("unsupported system type {other}"),
+        }
+    }
+    let raw_only = cfg.device == "hackrf" && !cfg.record_location.as_os_str().is_empty();
+    let mut file = if raw_only {
+        Some(fs::File::create(&cfg.record_location)?)
+    } else {
+        capture.map(fs::File::create_new).transpose()?
+    };
+    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
+    let mut outputs = vec![];
+    if !raw_only && !cfg.output_destinations.is_empty() {
+        let s = stream::Stream::new(&cfg.output_destinations, cfg.output_rate, metrics.clone())?;
+        outputs.push(Output::spawn("stream", 32, move |rx| s.run(rx))?);
+    }
+    if !raw_only && let Some(r) = cfg.recording.clone() {
+        let recorder = record::Recorder::new(r, cfg.output_rate)?;
+        outputs.push(Output::spawn("record", 64, move |rx| recorder.run(rx))?);
+    }
+    let mut buffer = vec![];
+    let (mut pairs, mut segments, mut samples) = (0u64, 0usize, 0usize);
+    eprintln!(
+        "starting {} center={} rate={}",
+        cfg.device, cfg.center_freq, cfg.sample_rate
+    );
+    let result = input::run(&cfg, |iq| {
+        pairs += iq.len() as u64 / 2;
+        if let Some(f) = file.as_mut() {
+            f.write_all(iq)?;
+        }
+        if raw_only {
+            return Ok(());
+        }
+        for s in &mut systems {
+            s.process(iq, &mut buffer);
+        }
+        for a in buffer.drain(..) {
+            segments += 1;
+            samples += a.samples.len();
+            let a = Arc::new(a);
+            let mut skipped = 0;
+            for output in &mut outputs {
+                let before = output.dropped;
+                output.send(&a)?;
+                skipped += output.dropped - before;
+            }
+            metrics.point(|| format!(
+                r"voice.types.output,frequency={:.4}\ MHz samples_written={}i,bytes_written={}i,skipped_outputs={}i",
+                a.freq as f64/1e6, a.samples.len(), a.samples.len()*4, skipped
+            ));
+        }
+        Ok(())
+    });
+    let mut errors = vec![];
+    for output in outputs {
+        if let Err(err) = output.finish() {
+            errors.push(err);
+        }
+    }
+    for s in &systems {
+        s.report();
+    }
+    drop(systems);
+    drop(metrics);
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    eprintln!("iq_pairs={pairs} segments={segments} audio_samples={samples}");
+    if let Some(err) = errors.pop() {
+        return Err(err);
+    }
+    result
+}

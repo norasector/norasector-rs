@@ -1,0 +1,43 @@
+# Copy this template, select an app and set EXTERNALIP to its dedicated IPv4.
+primary_region = "ord"
+
+[build]
+  build-target = "home"
+
+[env]
+  APP_MODE = "home"
+  HTTPPORT = "8090"
+  UDPMUXPORT = "50000"
+  PORT = "8642"
+
+[http_service]
+  internal_port = 8090
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "3s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[services]]
+  protocol = "udp"
+  internal_port = 50000
+  [[services.ports]]
+    port = 50000
+
+# The receiver reaches the ingester through WireGuard.
+[[services]]
+  protocol = "udp"
+  internal_port = 51820
+  [[services.ports]]
+    port = 51820
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Materialize deploy configs so normal flyctl and existing scripts use the same paths.
+set -eu
+cd "$(dirname "$0")/.."
+for config in site/fly/*.toml; do
+    test -f "$config" || { echo "Expected site/fly/<service>.toml" >&2; exit 1; }
+    service=$(basename "$config" .toml)
+    case "$service" in ""|*[!a-z0-9_-]*) echo "Invalid service name" >&2; exit 1;; esac
+    mkdir -p "fly/$service"
+    cp "$config" "fly/$service/fly.toml"
+    echo "Installed fly/$service/fly.toml"
+done
