@@ -505,13 +505,13 @@
   // Activity changes twice a second. Only invalidate paths whose state changed.
   function updateShapeStyles() {
     const now = Date.now();
+    const current = activityState.activeChannel;
     for (const shape of shapes) {
       const { system, channels } = shape;
       const replay = system === pb.activeSystemId && channels.some(ch => ch.tgid === pb.activeTgid);
       const tuned = channels.some(ch => isTuned(system, ch.tgid));
       let state: ZoneState = tuned ? 'tuned' : 'quiet';
       for (const ch of channels) {
-        const current = activityState.activeChannel;
         if (current.system_id === system && current.tgid === ch.tgid) {
           state = 'live';
           break;
@@ -554,7 +554,7 @@
     background: #141b21;
     font: 13px system-ui, sans-serif;
   }
-  .canvas :global(.leaflet-tile-pane) { filter: brightness(1.32) contrast(0.93) sepia(0.18) hue-rotate(160deg); }
+  .canvas :global(.leaflet-tile-pane) { filter: brightness(1.24) contrast(0.95) saturate(1.3); }
   .streets :global(.leaflet-tile-pane) { filter: invert(1) hue-rotate(180deg) saturate(0.45) brightness(1.12) contrast(0.88); }
   .canvas :global(.leaflet-interactive) { transition: fill-opacity 160ms, stroke-opacity 160ms; }
   @media (hover: hover) {
