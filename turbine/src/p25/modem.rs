@@ -1,5 +1,11 @@
 //! CQPSK downlink. All delay lines, the oscillator, and both tracking
 //! loops persist across USB transfers. Input is signed, interleaved I/Q.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod neon;
 use num_complex::{Complex32 as C, Complex64};
 use std::{
     f64::consts::{FRAC_PI_2, PI, TAU},
@@ -24,6 +30,12 @@ static OSC: LazyLock<Box<[Complex64; OSC_LEN]>> = LazyLock::new(|| {
 const N: usize = 81;
 #[derive(Default)]
 struct Mixer {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    cycle: Option<neon::Cycle>,
     phase: u32,
     step: u32,
     decim: usize,
@@ -35,6 +47,38 @@ struct Mixer {
     sums: [C; 3],
     stage: usize,
 }
+
+impl Mixer {
+    #[inline]
+    fn integrate(
+        &mut self,
+        input: &[u8],
+        osc: &[Complex64; OSC_LEN],
+        mut sum: C,
+        mut ramp: C,
+        mut phase: u32,
+    ) -> (C, C, u32) {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if let Some(cycle) = &mut self.cycle {
+            let (sum, ramp) = cycle.accumulate(input, phase, self.step, osc, sum, ramp);
+            let next = phase.wrapping_add(self.step.wrapping_mul((input.len() / 2) as u32));
+            return (sum, ramp, next);
+        }
+        for pair in input.as_chunks::<2>().0 {
+            // Match turbine-common's Q+jI convention through the mixer.
+            let x = C::new(pair[1] as i8 as f32, pair[0] as i8 as f32);
+            sum += product(x, osc[(phase >> (u32::BITS - OSC_BITS)) as usize]);
+            ramp += sum;
+            phase = phase.wrapping_add(self.step);
+        }
+        (sum, ramp, phase)
+    }
+}
+
 pub struct Modem {
     mixer: Mixer,
     fir: [f32; N],
@@ -75,6 +119,12 @@ impl Modem {
         });
         Self {
             mixer: Mixer {
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                ))]
+                cycle: neon::Cycle::new(step, decim),
                 step,
                 decim,
                 ..Default::default()
@@ -99,13 +149,7 @@ impl Modem {
             let n = (m.decim - m.count).min(iq.len() / 2);
             let (input, rest) = iq.split_at(n * 2);
             iq = rest;
-            for pair in input.as_chunks::<2>().0 {
-                // Match turbine-common's Q+jI convention through the mixer.
-                let x = C::new(pair[1] as i8 as f32, pair[0] as i8 as f32);
-                sum += product(x, osc[(phase >> (u32::BITS - OSC_BITS)) as usize]);
-                ramp += sum;
-                phase = phase.wrapping_add(m.step);
-            }
+            (sum, ramp, phase) = m.integrate(input, osc, sum, ramp, phase);
             m.count += n;
             if m.count < m.decim {
                 break;

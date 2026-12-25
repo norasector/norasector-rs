@@ -1,5 +1,40 @@
 # Receiver performance
 
+## ARM64 mixer benchmark
+
+On an Apple M1 the optimized build used **34.2% less receiver CPU time**
+than NoraSector `b6a9d8b` on the same 39.99 seconds of 12 MS/s P25 input.
+The two optimized replays took 10.42 and 11.16 CPU seconds. The four
+baseline replays took 15.39 to 17.22 seconds. Both live receivers kept
+running while one replay at a time sent 24 kHz audio over loopback.
+
+| Build | Runs | Mean CPU seconds | Peak MiB | p95 packet interval error, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar mixer in `b6a9d8b` | 4 | 16.38 | 8.09 | 8.75–9.05 |
+| NEON with one coefficient per sample | 2 | 11.93 | 8.06 | 8.19–8.64 |
+| NEON with both rotations precomputed | 2 | 10.79 | 8.41 | 8.93–9.07 |
+
+Every run decoded 1,598 control blocks, 514 grants and 721 speech bursts.
+All 1,306 packets matched across seven talkgroups, including the source
+IDs, durations and Opus bytes. The observer counted no sequence errors,
+reversed timestamps or backlog drops. We used `tools/measure.py` with
+debug logging enabled and recording, transcription and uploads disabled.
+The 52.24 seconds of output include concurrent calls.
+
+The mixer caches at most 2,048 rotations per carrier. It measures how
+far each sample's phase can drift before it selects a different entry in
+the original oscillator table. It recomputes the rotations before the first
+such change. This preserves the reference rounding and accumulation order.
+A rate sweep on the M1 also showed gains for 1, 1.6, 2 and 8 MS/s in the
+isolated modem. Actual CPU use depends on carrier count and sample rate.
+
+In a separate M4 Max stress test, eight logical systems decoded the same
+3.06-second sample repeated six times. All 7,112 packets matched. The
+extra tables increased peak memory from 12.56 to 14.14 MiB. Timing varied,
+including one optimized run with a 39.88 ms p99 interval error. The next
+two runs measured 4.46 and 4.66 ms. The M1 single-system replays measured 13.38 to
+14.21 ms at p99 with the new build.
+
 ## P25 scheduling and mixer benchmark
 
 An Apple M1 replayed the same 54.98 seconds of wideband IQ at 12 MS/s

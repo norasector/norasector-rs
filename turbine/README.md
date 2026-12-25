@@ -157,6 +157,13 @@ limit. Monitor disk space, and keep the spool outside cleanup trees.
 
 ## Threading and architecture
 
+On little-endian ARM64 with NEON the P25 mixer reuses short oscillator
+cycles and processes four IQ pairs per iteration. The receiver selects
+the scalar path automatically on other platforms and for offsets that
+lack a short cycle. No configuration changes are required. See the
+[mixer benchmark](PERFORMANCE.md#arm64-mixer-benchmark) for CPU,
+memory and packet timing measurements.
+
 1. The HackRF USB callback copies valid bytes into a bounded 16-transfer
    queue. File and RTL-SDR reads feed the same signed IQ interface.
 2. Each `RadioSystem` receives the IQ buffer by shared reference and

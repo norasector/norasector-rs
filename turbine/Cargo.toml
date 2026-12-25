@@ -23,3 +23,8 @@ uuid = { version = "1", features = ["v4"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# File replay runs against the sample clock. Keep the receiver fast enough
+# to meet packet deadlines in debug and test builds, too.
+[profile.dev.package.turbine]
+opt-level = 1
