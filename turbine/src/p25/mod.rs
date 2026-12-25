@@ -157,7 +157,7 @@ impl Receiver {
     }
 }
 impl RadioSystem for Receiver {
-    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>) {
+    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>, parallel: bool) {
         let last = self.now;
         let b = self.band;
         self.now += iq.len() as u64 / 2;
@@ -176,25 +176,27 @@ impl RadioSystem for Receiver {
             }
             c.expires.iter().any(|&t| t > now)
         });
-        let controls = &mut self.controls;
-        let voice = &mut self.voice;
-        let mut control_task = || {
-            if let Some(i) = locked {
-                controls[i].process(iq, now)
-            } else {
-                controls.par_iter_mut().for_each(|c| c.process(iq, now));
-            }
+        // Process the same grant snapshot in both modes. Waking the worker
+        // pool for every small transfer costs more CPU than decoding inline.
+        let controls = match locked {
+            Some(i) => &mut self.controls[i..=i],
+            None => &mut self.controls[..],
         };
-        // No locks in the sample loop. Wait for the batch before changing
-        // assignments, so each decoder sees a consistent grant snapshot.
-        if voice.is_empty() && locked.is_some() {
-            control_task();
+        let voice = &mut self.voice;
+        if parallel && (controls.len() > 1 || voice.iter().any(Carrier::active)) {
+            rayon::join(
+                || controls.par_iter_mut().for_each(|c| c.process(iq, now)),
+                || voice.par_iter_mut().for_each(|v| v.process(iq, b.output)),
+            );
         } else {
-            rayon::join(control_task, || {
-                voice.par_iter_mut().for_each(|v| v.process(iq, b.output))
-            });
+            for c in controls {
+                c.process(iq, now);
+            }
+            for v in voice.iter_mut() {
+                v.process(iq, b.output);
+            }
         }
-        for c in controls {
+        for c in &mut self.controls {
             for (nac, block) in c.blocks.drain(..) {
                 self.blocks += 1;
                 if let Some(field) = control::metric(block) {
@@ -278,9 +280,9 @@ mod tests {
         receiver.assign(g);
         receiver.now = 23999998;
         let mut audio = vec![];
-        receiver.process(&[0; 2], &mut audio);
+        receiver.process(&[0; 2], &mut audio, false);
         assert_eq!(receiver.voice.len(), 1);
-        receiver.process(&[0; 2], &mut audio);
+        receiver.process(&[0; 2], &mut audio, true);
         assert!(receiver.voice.is_empty());
     }
 }

@@ -1,18 +1,25 @@
 //! CQPSK downlink. All delay lines, the oscillator, and both tracking
 //! loops persist across USB transfers. Input is signed, interleaved I/Q.
-use num_complex::Complex32 as C;
+use num_complex::{Complex32 as C, Complex64};
 use std::{
     f64::consts::{FRAC_PI_2, PI, TAU},
     sync::LazyLock,
 };
 
-static OSC: LazyLock<Vec<C>> = LazyLock::new(|| {
-    (0..16384)
+// Keep the reference f32 coefficients but widen them once, outside
+// the sample loop. Using the high OSC_BITS of phase bounds the index.
+const OSC_BITS: u32 = 14;
+const OSC_LEN: usize = 1 << OSC_BITS;
+static OSC: LazyLock<Box<[Complex64; OSC_LEN]>> = LazyLock::new(|| {
+    (0..OSC_LEN)
         .map(|i| {
-            let (s, c) = (TAU * i as f64 / 16384.).sin_cos();
-            C::new(c as f32, s as f32)
+            let (s, c) = (TAU * i as f64 / OSC_LEN as f64).sin_cos();
+            Complex64::new(c as f32 as f64, s as f32 as f64)
         })
-        .collect()
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+        .try_into()
+        .unwrap()
 });
 const N: usize = 81;
 #[derive(Default)]
@@ -95,7 +102,7 @@ impl Modem {
             for pair in input.as_chunks::<2>().0 {
                 // Match turbine-common's Q+jI convention through the mixer.
                 let x = C::new(pair[1] as i8 as f32, pair[0] as i8 as f32);
-                sum += product(x, osc[(phase >> 18) as usize]);
+                sum += product(x, osc[(phase >> (u32::BITS - OSC_BITS)) as usize]);
                 ramp += sum;
                 phase = phase.wrapping_add(m.step);
             }
@@ -141,9 +148,9 @@ impl Modem {
 // once per component. Two rounded f32 products can move a marginal
 // symbol across the decision boundary after the running sums.
 #[inline]
-fn product(a: C, b: C) -> C {
+fn product(a: C, b: Complex64) -> C {
+    let (c, d) = (b.re, b.im);
     let (re, im) = (a.re as f64, a.im as f64);
-    let (c, d) = (b.re as f64, b.im as f64);
     C::new(
         (-im).mul_add(d, re * c) as f32,
         re.mul_add(d, im * c) as f32,
@@ -176,7 +183,7 @@ impl Timing {
                     .mul_add(error, self.drift)
                     .clamp(-0.002 * self.sps, 0.002 * self.sps);
                 self.clock = alpha.mul_add(error, self.clock);
-                let diff = product(x, self.prev.conj());
+                let diff = product(x, Complex64::new(self.prev.re as f64, -self.prev.im as f64));
                 let angle = (diff.im as f64).atan2(diff.re as f64) - self.offset;
                 let quadrant = (angle / FRAC_PI_2).floor();
                 self.offset += 0.035 * (angle - (quadrant + 0.5) * PI / 2.);
@@ -191,6 +198,17 @@ impl Timing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixer_preserves_reference_rounding() {
+        let x = C::new(-127., 93.);
+        for (i, &coefficient) in OSC.iter().enumerate() {
+            let (s, c) = (TAU * i as f64 / 16384.).sin_cos();
+            let (c, s) = (c as f32 as f64, s as f32 as f64);
+            let expected = C::new((-127. * c - 93. * s) as f32, (93. * c - 127. * s) as f32);
+            assert_eq!(product(x, coefficient), expected);
+        }
+    }
+
     #[test]
     fn arbitrary_usb_boundaries() {
         let input: Vec<_> = (0..400000).map(|i| (i * 17 + i / 7) as u8).collect();

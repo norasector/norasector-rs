@@ -8,7 +8,7 @@ correction, and IMBE and AMBE-2250 decoders are written in Rust.
 This copy is based on Rust Turbine revision `17ea22ec458c7a4a24b02ce8fd30f0742fc4d9c5` with NoraSector home integration. See [LICENSE](LICENSE).
 
 This port follows [Go Turbine at 0695486](https://github.com/norasector/turbine/tree/0695486032985b27cea064b2e71c1f654abe150f).
-[WSP replay results](PERFORMANCE.md) include a comparison of the Opus
+[Receiver replay results](PERFORMANCE.md) include a comparison of the Opus
 payloads and talkgroup metadata.
 
 ## Build and run
@@ -68,7 +68,7 @@ for one site. To add a second site for the same system, set
 Use the second site's control channels and keep the two lists distinct.
 All control and voice carriers must fit in the same capture. Each site
 tracks its own control lock, channel assignments and voice decoders.
-Both run in parallel, so budget CPU for both sets of carriers.
+Both sites decode every transfer, so budget CPU for both sets of carriers.
 
 The first decoded audio on a talkgroup starts a selection window.
 Primary audio passes immediately. Fallback audio waits 250 ms, giving
@@ -163,11 +163,13 @@ limit. Monitor disk space, and keep the spool outside cleanup trees.
    produces tagged PCM. P25 keeps control lock, band plans, grants,
    demodulators and vocoders in `src/p25`. To add a system, implement
    `RadioSystem` and register its YAML type in `src/main.rs`.
-3. A persistent Rayon pool runs independent carriers in parallel. A
-   single locked control channel can run inline. Each worker owns its
-   carrier state for the duration of the transfer. Both Phase II slots
-   share a 6000-symbol/s modem, with independent signaling, speech
-   predictors and resamplers. Phase I uses 4800 symbols/s.
+3. The receiver normally decodes each transfer on the input thread.
+   If decoding takes at least 75% of two consecutive transfer intervals
+   or twice the interval for a single transfer, it enables the Rayon pool
+   for 250 ms of signal time. Independent carriers and sites can then run
+   in parallel. Each carrier keeps its decoder state across switches.
+   Both Phase II slots share a 6000-symbol/s modem, with independent
+   signaling, speech predictors and resamplers. Phase I uses 4800 symbols/s.
 4. The receiver applies grant changes between transfers. One second
    without a CRC-valid block restarts control scanning. Phase I and
    Phase II grants expire after three and two seconds respectively.

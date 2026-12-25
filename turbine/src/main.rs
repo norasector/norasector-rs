@@ -14,11 +14,12 @@ use audio::{Audio, Resampler};
 /// A system owns all protocol-specific state. The input loop shares one
 /// signed IQ buffer across systems and fans their tagged PCM out to sinks.
 trait RadioSystem: Send {
-    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>);
+    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>, parallel: bool);
     fn flush(&mut self, _out: &mut Vec<Audio>) {}
     fn report(&self);
 }
 
+mod budget;
 mod input;
 mod metrics;
 mod record;
@@ -156,6 +157,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
+    let mut budget = budget::DecodeBudget::default();
     let result = input::run(&cfg, |iq| {
         pairs += iq.len() as u64 / 2;
         if let Some(f) = file.as_mut() {
@@ -164,9 +166,12 @@ fn main() -> Result<()> {
         if raw_only {
             return Ok(());
         }
+        let parallel = budget.parallel();
+        let start = std::time::Instant::now();
         for s in &mut systems {
-            s.process(iq, &mut buffer);
+            s.process(iq, &mut buffer, parallel);
         }
+        budget.observe(iq.len() / 2, cfg.sample_rate, start.elapsed());
         publish(&mut buffer)
     });
     for system in &mut systems {

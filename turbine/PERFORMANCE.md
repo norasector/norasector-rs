@@ -1,10 +1,52 @@
-# WSP comparison on aether
+# Receiver performance
+
+## P25 scheduling and mixer benchmark
+
+An Apple M1 replayed the same 54.98 seconds of wideband IQ at 12 MS/s
+with 24 kHz audio. The reported replays ran one at a time over SSH
+while both live receivers continued running. The harness measured user plus
+system CPU time with `wait4` and received Opus on loopback. Debug logging
+was on. Recording, uploads and telemetry were off. Ranges show both runs
+where repeated. The installed build was tested between the two optimized
+runs. The pre-change Rust source was NoraSector revision `af19490`.
+
+| Receiver | CPU seconds | Peak MiB | p95 interval error, ms | Packets |
+| --- | ---: | ---: | ---: | ---: |
+| Go `0695486` | 34.30–36.19 | 26.77–27.72 | 5.33–5.83 | 1389 |
+| Installed Rust `b7bb636` | 31.18 | 8.31 | 8.52 | 1390 |
+| Rust before changes | 31.32 | 8.23 | 8.26 | 1390 |
+| Rust with adaptive scheduling | 21.73 | 8.31 | 8.32 | 1390 |
+| Rust with both changes | 19.34–19.78 | 8.36–8.44 | 8.25–8.34 | 1390 |
+
+The optimized build averaged 19.56 CPU seconds. That saved
+37.3% against the installed Rust build, 37.5% against the pre-change
+source build and 44.5% against the Go mean on this capture.
+All decoded 2,194 valid control blocks, 528 grants and 767 speech bursts
+across eight talkgroups. Every Rust run delivered 55.60 seconds of audio
+with the same per-group Opus digest, no sequence or timestamp errors
+and no UDP backlog drops. Audio duration includes simultaneous calls.
+The Go runs matched each other and emitted one fewer 40 ms packet each.
+
+Sampling on an M4 Max showed frequent Rayon worker yields. Most of the
+decoding work was in the CQPSK mixer. The input thread now decodes
+transfers inline when it can keep up. The mixer widens the reference
+oscillator values to double precision once when it builds the table.
+This removes conversions from the sample loop and adds 128 KiB to the
+shared table. See the [receiver architecture](README.md) for thresholds.
+
+In a separate stress test on an M4 Max, eight logical systems decoded
+the same 3.06-second input repeated six times. CPU time fell from 24.49
+to 9.43 seconds. All 7,112 packets matched, but the p95 absolute error
+in packet spacing rose from 3.32 to 7.55 ms. These measurements cover
+specific workloads. They do not predict live utilization at every call rate.
+
+## Earlier WSP comparison on aether
 
 Measured on an Apple M1 running macOS 15.6. The Go reference was built
 from a clean checkout of `0695486032985b27cea064b2e71c1f654abe150f`.
 Rust used Cargo's release profile. Both ran natively on the same host.
 
-## Matched 107.28-second IQ replay
+### Matched 107.28-second IQ replay
 
 | Measurement | Go | Rust |
 | --- | ---: | ---: |
@@ -44,7 +86,7 @@ run with the same mixer precision used 14.884 CPU seconds and 6.61 MiB
 peak RSS and matched the 419-packet digest. These figures describe one
 capture and its carrier load. They do not establish maximum capacity.
 
-## Live check
+### Live check
 
 A Rust development build drove only the WSP HackRF at 772 MHz and
 12 MS/s, with RF amp on, LNA 24 dB, VGA 42 dB and 24 kHz output. The

@@ -8,8 +8,8 @@ struct Site {
     audio: Vec<Audio>,
 }
 impl Site {
-    fn process(&mut self, iq: &[u8]) {
-        self.receiver.process(iq, &mut self.audio);
+    fn process(&mut self, iq: &[u8], parallel: bool) {
+        self.receiver.process(iq, &mut self.audio, parallel);
     }
 }
 
@@ -37,8 +37,16 @@ impl Pair {
 }
 
 impl RadioSystem for Pair {
-    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>) {
-        rayon::join(|| self.primary.process(iq), || self.fallback.process(iq));
+    fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>, parallel: bool) {
+        if parallel {
+            rayon::join(
+                || self.primary.process(iq, true),
+                || self.fallback.process(iq, true),
+            );
+        } else {
+            self.primary.process(iq, false);
+            self.fallback.process(iq, false);
+        }
         let now = self.primary.receiver.now;
         self.selector.advance(now, out);
         for a in self.primary.audio.drain(..) {
