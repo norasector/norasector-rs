@@ -125,6 +125,7 @@
   let aircraft = $state(true);
   let zoom = $state(region.zoom);
   const carto = import.meta.env.VITE_CARTO_KEY;
+  let streets = $state(!carto);
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const styles = {
@@ -189,14 +190,37 @@
     map.attributionControl.setPrefix(false);
     map.on('zoomend', () => zoom = map.getZoom());
 
-    const url = carto
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=' + encodeURIComponent(carto)
-      : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-    L.tileLayer(url, {
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' +
-        (carto ? ' &copy; <a href="https://carto.com/">CARTO</a>' : ''),
-      maxZoom: 19,
-    }).addTo(map);
+    const credit = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+    function addStreets() {
+      streets = true;
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: credit,
+        maxZoom: 19,
+      }).addTo(map);
+    }
+
+    if (carto) {
+      const layer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=' + encodeURIComponent(carto), {
+        attribution: credit + ' &copy; <a href="https://carto.com/">CARTO</a>',
+        maxZoom: 19,
+      });
+      // Leaflet finishes the initial view even if every tile was rejected.
+      // A single missing tile should never switch providers.
+      let receivedTile = false;
+      layer.once('tileload', () => { receivedTile = true; });
+      layer.once('load', () => {
+        if (receivedTile) return;
+        // Leaflet still needs its map reference after firing the load event.
+        queueMicrotask(() => {
+          if (!map.hasLayer(layer)) return;
+          layer.remove();
+          addStreets();
+        });
+      });
+      layer.addTo(map);
+    } else {
+      addStreets();
+    }
 
     geoJsonLayer = L.layerGroup().addTo(map);
     incidentLayer = L.layerGroup().addTo(map);
@@ -533,7 +557,7 @@
 </script>
 
 <div class="radio-map" data-tour="map">
-  <div bind:this={mapEl} class="canvas" class:streets={!carto}></div>
+  <div bind:this={mapEl} class="canvas" class:streets></div>
   <MapControls
     bind:zones bind:live bind:ended bind:aircraft {zoom} minZoom={1} maxZoom={19}
     changeZoom={step => map.setZoom(zoom + step, { animate: !reducedMotion })}

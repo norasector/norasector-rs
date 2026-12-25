@@ -1018,6 +1018,27 @@ test('bulk activity cannot overwrite newer channel and radio updates on the tuni
   await expect(badge).toHaveCount(0);
 });
 
+test('a rejected basemap falls back to street tiles and keeps the radio zones', async ({ page }) => {
+  await openScanner(page);
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  let rejected = 0;
+  await page.route('https://*.basemaps.cartocdn.com/**', route => {
+    rejected++;
+    return route.fulfill({ status: 403, body: 'Forbidden' });
+  });
+  await page.route('https://tile.openstreetmap.org/**', route => route.fulfill({
+    contentType: 'image/svg+xml',
+    body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"/>',
+  }));
+  await page.getByRole('button', { name: 'Fire map', exact: true }).tap();
+  await expect(page.locator('.leaflet-tile-loaded').first()).toHaveAttribute('src', /tile\.openstreetmap\.org/);
+  expect(rejected).toBeGreaterThan(0);
+  expect(errors).toEqual([]);
+  await expect(page.locator('.leaflet-control-attribution')).not.toContainText('CARTO');
+  await expect(page.locator('.leaflet-overlay-pane path').first()).toBeVisible();
+});
+
 test('map layers, tune links and incident details work while listening', async ({ page }) => {
   await openScanner(page);
   await page.getByRole('button', { name: 'Fire map', exact: true }).tap();

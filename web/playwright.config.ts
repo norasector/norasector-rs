@@ -11,7 +11,7 @@ export default defineConfig({
   webServer: {
     command: 'npm run dev -- --host 127.0.0.1 --port 5199 --strictPort',
     url: 'http://127.0.0.1:5199',
-    env: { VITE_API_URL: '' },
+    env: { VITE_API_URL: '', VITE_CARTO_KEY: 'test-map-key' },
   },
   projects: [
     { name: 'chromium', use: { browserName: 'chromium' } },
