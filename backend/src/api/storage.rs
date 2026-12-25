@@ -46,7 +46,16 @@ impl Storage {
             region: setting("AWS_REGION", "us-east-1"),
             endpoint,
         };
-        let bucket = Bucket::new(&name, region, credentials)?.with_path_style();
+        let mut bucket = Bucket::new(&name, region, credentials)?.with_path_style();
+        // Some providers disable object ACLs entirely. Leave permissions to the
+        // bucket unless the operator explicitly opts into public recordings.
+        if let Some(acl) = optional("RECORDINGACL") {
+            ensure!(
+                acl == "public-read",
+                "RECORDINGACL must be public-read or unset"
+            );
+            bucket.add_header("x-amz-acl", "public-read");
+        }
         let base =
             optional("RECORDINGCDNURL").context("set RECORDINGCDNURL to the public bucket URL")?;
         Ok(Self::Object {
