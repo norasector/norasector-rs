@@ -11,6 +11,51 @@ Use the repository root as the build context. The root Dockerfile produces three
 
 The server needs Redis and PostgreSQL with the [migrations](../migrations/) applied. The Dockerfile packages application code. Compose supplies the data services and runs Flyway. A fresh container without those services will fail its startup checks.
 
+## Broadcast your radio over the internet
+
+Turbine sends one audio stream per active talkgroup to your server. NoraSector follows each listener’s channel choices and streams the selected audio to their browser over WebRTC. As more people tune in, the extra traffic comes from the server. The Mac beside the radio sends the same streams.
+
+```mermaid
+flowchart LR
+    radio["Mac mini + SDR"] -->|Private audio link| server["NoraSector server"]
+    server -->|WebRTC| fire["Listener A · Fire dispatch"]
+    server -->|WebRTC| police["Listener B · North precinct"]
+```
+
+### Prepare the listener site
+
+1. Test your receiver and channels [on the Mac](../README.md#run-it-all-on-your-mac-mini) first. Keep the same system IDs and talkgroup IDs when you [install the catalog](#a-private-site-on-top-of-the-base) on the server.
+2. Run the listener site on [one Fly app](#one-app), [separate Fly apps](#separate-apps-with-the-same-tooling) or a [Compose host](#compose). For a server that also has the radio attached, you can keep the local receiver connection and skip the remote receiver configuration below.
+3. Serve the web app over HTTPS and configure WebRTC with the server's reachable address and UDP port. Keep the receiver connection on a private network. For a remote Mac, connect it to the server using WireGuard or an equivalent private link.
+4. Decide which calls to share. The catalog controls what appears in the UI. Filter sensitive traffic at the source before sending it to a public server. The scanner allows public listening by default. For a limited audience, put access controls in front of the site and its media.
+
+### Connect a remote Mac mini
+
+Stop the local Turbine process so it releases the radio. Copy your working radio configuration to `local/my-area/broadcast.yaml`. Keep the device, frequencies and systems unchanged. Replace `output_destinations` with the private address of your ingester. This example uses the WireGuard server address in the Fly setup.
+
+```yaml
+output_destinations:
+  - host: 10.100.0.1
+    port: 8642
+```
+
+For live audio only, omit the `recording` section. To offer replay, add the following section with your actual HTTPS API origin and set `NORASECTOR_API_KEY` in the receiver's environment to the server's `RECORDING_KEY`. Use a dedicated spool so local pending recordings stay separate.
+
+```yaml
+recording:
+  server: https://scanner.example.org
+  spool_path: local/broadcast-spool
+```
+
+Launch Turbine directly from the repository root. The home setup command overrides the configured destinations to send audio and recordings to the local scanner.
+
+```sh
+make receiver
+./turbine/target/release/turbine --config local/my-area/broadcast.yaml
+```
+
+Before sharing the link, open it on a phone with Wi-Fi switched off. Check that you can hear a live call, switch channels and play a recording if enabled. If the page loads but live audio never connects, check the advertised address, WebRTC UDP port and [TURN settings](#runtime-configuration).
+
 ## Compose
 
 Use `./setup` for an installation on one computer. It creates `local/home.env`, uses the `norasector-home` project and checks the region before replacing the scanner. The volume `db17` stores the PostgreSQL 17 cluster and `recordings` holds local media. Back up both. Keep old PostgreSQL data directories separate when switching major versions. To restore content use a database dump or connect the Rust API directly to the existing migrated database.

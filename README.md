@@ -1,18 +1,71 @@
 # NoraSector
 
-Run a radio scanner on your own computer. Listen in a browser, pin a priority channel, explore dispatch areas on a map, and replay recent calls. One Rust process handles the API, audio ingestion and WebRTC. The same binary runs those services separately on a server.
+**Turn a Mac mini and a USB radio into a live scanner. Listen at home or broadcast over the internet.**
 
-## Start on this computer
+One radio can serve many listeners. You can follow fire dispatch while a friend listens to the north precinct. Each of you picks your own channels in a browser. Pin a priority channel, see which dispatch areas are active on the map, or replay a call you missed.
 
-Install Docker with Compose v2 and Python 3.10 or newer. Start Docker, open a terminal in this directory and run the following command. On Windows use a WSL2 shell with Docker integration.
+**[Run it all on your Mac mini](#run-it-all-on-your-mac-mini)**
+
+Plug in an antenna and a supported software-defined radio (SDR). Your Mac decodes local P25 radio traffic, runs the web app and stores the recordings. You can listen privately without renting a server or setting up a cloud account.
+
+**[Broadcast your radio over the internet](docs/deployment.md#broadcast-your-radio-over-the-internet)**
+
+Keep the radio and antenna where reception is best. Send the audio to a server you control, then share a link. Listeners can tune in from a phone or laptop without installing an app or buying a radio.
+
+## Try the scanner without a radio
+
+Install Docker with Compose v2 and Python 3.10 or newer. Start Docker and run this command from the repository root. On Windows use a WSL2 shell with Docker integration.
 
 ```sh
 ./setup
 ```
 
-Open [the scanner](http://127.0.0.1:8090) and select **Start listening**. First launch builds the Svelte frontend and Rust backend, generates local credentials, migrates PostgreSQL and checks connectivity to Redis. The first compile can take several minutes. You can close the terminal after the address appears.
+Open [the scanner](http://127.0.0.1:8090) and select **Start listening**. The first build can take several minutes. A fresh install opens **River County**, a fictional catalog with four channels and two map areas. You can explore the controls and map immediately. The scanner stays silent until you connect a receiver.
 
-A new checkout opens **River County**, a fictional catalog with four channels and two map areas. You can explore it immediately. **Live audio requires a receiver** within range of the system. The example contains no live feed or prerecorded calls.
+## Run it all on your Mac mini
+
+You'll need a HackRF or RTL-SDR, an antenna, and a compatible radio system within range. [Turbine](turbine/README.md), the included receiver, follows unencrypted P25 Phase I and II group calls on CQPSK simulcast systems. Listeners can choose among the channels your radio can receive within its capture bandwidth.
+
+On macOS, Turbine runs directly on the Mac for USB access. Docker runs the scanner, PostgreSQL and Redis. Live audio and recordings stay on your machine by default. The map downloads background tiles from OpenStreetMap.
+
+### 1. Set up the receiver
+
+Install Docker with Compose v2 and Python 3.10 or newer if you skipped the demo. From the repository root, use Homebrew to install the receiver dependencies, then copy the starter files.
+
+```sh
+brew install rust hackrf librtlsdr opus
+mkdir -p local
+cp -R examples/river local/my-area
+```
+
+### 2. Add your channels and map
+
+Edit the files in `local/my-area/`. The sample frequencies and channel numbers are fictional.
+
+| File | What to change |
+| --- | --- |
+| `radio.yaml` | Choose your SDR. Set its sample rate, center frequency and local site's control frequencies in Hz. |
+| `channels.csv` | Enter the talkgroup IDs, names and departments you want to list. |
+| `project.json` | Match the system ID in `radio.yaml`, choose starter channels and set the map center. |
+| `beats.geojson` | Replace the sample boundaries with your own. You can omit `maps` from `project.json` to start without boundaries. |
+
+You can enter the channels yourself or import a CSV from [RadioReference](https://www.radioreference.com/). The maintainer has paid about **$15** for access when refreshing the data. Check current pricing before buying. There is no RadioReference login or subscription requirement in NoraSector.
+
+[Build a region](docs/regions.md) walks through talkgroup IDs, starter packs, exporting a precinct layer from QGIS, matching beats to dispatch channels, and checking the result. With Codex you can also use `$norasector-channels` and `$norasector-maps` with your local source files. Both use the same importer as the command line.
+
+### 3. Start listening
+
+Connect the radio, start Docker and run the following command. It builds the scanner, creates local credentials, prepares the database, imports your region and starts Turbine.
+
+```sh
+./setup --project local/my-area/project.json --receiver local/my-area/radio.yaml
+```
+
+Open [the scanner](http://127.0.0.1:8090), pick a starter pack and select **Start listening**. When a call comes in, the scanner shows which channel you’re hearing.
+
+Turbine runs in the foreground. Ctrl-C stops the radio and leaves the scanner running. Next time, run `./setup --receiver local/my-area/radio.yaml` to use the saved catalog. Use the [home network settings](docs/deployment.md#compose) to listen from other devices on your Wi-Fi.
+
+## Manage your scanner
 
 | Task | Command |
 | --- | --- |
@@ -26,32 +79,11 @@ A new checkout opens **River County**, a fictional catalog with four channels an
 
 The scanner binds to loopback by default. Keep `local/home.env` private and back it up with your database and recordings. It contains the generated PostgreSQL password, upload key and admin key. `local/setup.json` remembers the active catalog. Use a separate Compose project and ports for an independent installation.
 
-## Add your own channels and map
+## Linux and other receivers
 
-```sh
-mkdir -p local
-cp -R examples/river local/my-area
-# Edit project.json, channels.csv, and the optional boundary files.
-./setup --project local/my-area/project.json
-```
+On Linux, use the [native receiver dependencies](turbine/README.md#build-and-run) with the same setup commands. Only one process can open a radio at a time.
 
-You can type the channel rows yourself or import an export from [RadioReference](https://www.radioreference.com/). The maintainer has paid about **$15** for access when refreshing the data. Check current pricing before buying. There is no RadioReference login or subscription requirement in NoraSector.
-
-[Build a region](docs/regions.md) walks through talkgroup IDs, starter packs, exporting a precinct layer from QGIS, matching beats to dispatch channels, and checking the result. With Codex you can also use `$norasector-channels` and `$norasector-maps` with your local source files. Both use the same importer as the command line.
-
-## Receive radio traffic
-
-The optional [Rust Turbine receiver](turbine/README.md) follows clear P25 Phase I and II group calls. Connect a supported HackRF or RTL-SDR and an appropriate antenna. Edit `local/my-area/radio.yaml` for your device, sample rate, center frequency and control frequencies in Hz. Its system ID must match `project.json`. Frequencies must fit the capture bandwidth. A list of talkgroups alone cannot tune an SDR.
-
-On macOS or Linux with the [native dependencies](turbine/README.md#build-and-run) installed, start the whole system with one command.
-
-```sh
-./setup --project local/my-area/project.json --receiver local/my-area/radio.yaml
-```
-
-Turbine runs in the foreground. Ctrl-C stops the radio and leaves the scanner running. Subsequent starts only need `./setup --receiver local/my-area/radio.yaml`. Home mode directs audio and recording uploads to this scanner and stores pending calls under `local/spool`. Use absolute paths for file replay. Only one process can open a radio.
-
-On Linux, `lsusb` shows the bus and device numbers. To run the receiver in Docker, pass the exact device node. This example uses bus 001 and device 005.
+`lsusb` shows the bus and device numbers. To run the receiver in Docker, pass the exact device node. This example uses bus 001 and device 005.
 
 ```sh
 ./setup --receiver local/my-area/radio.yaml --usb-device /dev/bus/usb/001/005
@@ -61,6 +93,6 @@ Already have a receiver? It can send framed Opus to UDP 8642 and upload calls to
 
 ## Deployment and licenses
 
-[Deploy with Compose or Fly](docs/deployment.md) explains storage, private site overlays, single-machine and split deployments, TURN and worker modes. The optional workers start separately. Speech transcription requires an external transcriber.
+One Rust process handles the API, audio ingestion and WebRTC on a home installation. The same binary can run those services separately. See [Deploy with Compose or Fly](docs/deployment.md) for storage, custom site settings, TURN and optional workers. Speech transcription requires an external transcriber.
 
 The scanner, web UI, setup tools and examples use the [MIT license](LICENSE). [Turbine](turbine/LICENSE) is a separate GPL-3.0-or-later program. The shared [audio message schema](protocol/opus_frame.proto) retains its [Apache-2.0 license](protocol/LICENSE). See [notices and provenance](NOTICES.md).
