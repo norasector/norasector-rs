@@ -36,19 +36,18 @@ Install Docker with Compose v2 and Python 3.10 or newer if you skipped the demo.
 
 ```sh
 brew install rust hackrf librtlsdr opus
-mkdir -p local
-cp -R examples/river local/my-area
+./setup --init
 ```
 
 ### 2. Add your channels and map
 
-Edit the files in `local/my-area/`. The sample frequencies and channel numbers are fictional.
+Edit your private [site folder](site/START_HERE.md). Git tracks only the guide in this folder. The starter frequencies and channel numbers are fictional. The initialization step runs offline and leaves an existing site alone.
 
 | File | What to change |
 | --- | --- |
-| `radio.yaml` | Choose your SDR. Set its sample rate, center frequency and local site's control frequencies in Hz. |
+| `turbine/radio.yaml` or `turbine/hackrf.yaml` | Choose the RTL-SDR or HackRF file. Set its sample rate, center frequency and local site's control frequencies in Hz. |
 | `channels.csv` | Enter the talkgroup IDs, names and departments you want to list. |
-| `project.json` | Match the system ID in `radio.yaml`, choose starter channels and set the map center. |
+| `project.json` | Match the system ID in your receiver file, choose starter channels and set the map center. |
 | `beats.geojson` | Replace the sample boundaries with your own. You can omit `maps` from `project.json` to start without boundaries. |
 
 You can enter the channels yourself or import a CSV from [RadioReference](https://www.radioreference.com/). The maintainer has paid about **$15** for access when refreshing the data. Check current pricing before buying. There is no RadioReference login or subscription requirement in NoraSector.
@@ -60,21 +59,23 @@ You can enter the channels yourself or import a CSV from [RadioReference](https:
 Connect the radio, start Docker and run the following command. It builds the scanner, creates local credentials, prepares the database, imports your region and starts Turbine.
 
 ```sh
-./setup --project local/my-area/project.json --receiver local/my-area/radio.yaml
+./setup --receiver
 ```
+
+The command above uses `site/turbine/radio.yaml`. For a HackRF run `./setup --receiver site/turbine/hackrf.yaml` instead.
 
 Open [the scanner](http://127.0.0.1:8090), pick a starter pack and select **Start listening**. When a call comes in, the scanner shows which channel you’re hearing.
 
-Turbine runs in the foreground. Ctrl-C stops the radio and leaves the scanner running. Next time, run `./setup --receiver local/my-area/radio.yaml` to use the saved catalog. Use the [home network settings](docs/deployment.md#compose) to listen from other devices on your Wi-Fi.
+Turbine runs in the foreground. Ctrl-C stops the radio and leaves the scanner running. Use the same command after editing your channels or map. Use the [home network settings](docs/deployment.md#compose) to listen from other devices on your Wi-Fi.
 
 ## Manage your scanner
 
 | Task | Command |
 | --- | --- |
-| Start or update, keeping your catalog and data | `./setup` |
+| Start or refresh the active site | `./setup` |
 | Restart without rebuilding the image | `./setup --no-build` |
-| Check a CSV and map project | `./setup --project examples/river/project.json --check` |
-| Import and start your project | `./setup --project local/my-area/project.json` |
+| Validate your site catalog | `./setup --check` |
+| Switch back to your own project | `./setup --project site/project.json` |
 | Use a previously built catalog | `./setup --region local/my-catalog` |
 | Check readiness | `curl http://127.0.0.1:8090/healthz` |
 | Stop, keeping Postgres and recordings | `./setup --stop` |
@@ -88,7 +89,7 @@ On Linux, use the [native receiver dependencies](turbine/README.md#build-and-run
 `lsusb` shows the bus and device numbers. To run the receiver in Docker, pass the exact device node. This example uses bus 001 and device 005.
 
 ```sh
-./setup --receiver local/my-area/radio.yaml --usb-device /dev/bus/usb/001/005
+./setup --receiver --usb-device /dev/bus/usb/001/005
 ```
 
 Already have a receiver? It can send framed Opus to UDP 8642 and upload calls to `POST /recordings` with `X-Api-Key` set to the recording key. See the [wire format and development guide](docs/development.md).

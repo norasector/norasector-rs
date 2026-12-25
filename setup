@@ -2,6 +2,7 @@
 """Configure and start NoraSector on this computer. No Python packages required."""
 import argparse
 import csv
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ from urllib.request import urlopen
 from tools.region import build, load, write
 
 ROOT = Path(__file__).resolve().parent
+SITE = ROOT / "site"
+PROJECT = SITE / "project.json"
 HOME = ROOT / "local"
 STATE = HOME / "setup.json"
 ENV = HOME / "home.env"
@@ -39,18 +42,67 @@ def keys():
     return settings
 
 
+def init_site():
+    """Copy the example once, before any Docker or credential setup."""
+    SITE.mkdir(exist_ok=True)
+    if any(p.name not in {"START_HERE.md", ".DS_Store"} for p in SITE.iterdir()):
+        raise ValueError("site/ already contains local files. Edit them in place or see examples/river/")
+    (SITE / "turbine").mkdir()
+    for name in ("project.json", "channels.csv", "beats.geojson", "radio.yaml", "hackrf.yaml"):
+        dest = SITE / "turbine" if name.endswith(".yaml") else SITE
+        with (dest / name).open("xb") as out:
+            out.write((ROOT / "examples" / "river" / name).read_bytes())
+    print("Created site/ with fictional River County settings. Edit the files, then run ./setup.")
+
+
+def select_region(args, config):
+    project = args.project
+    if not project and not args.region and config.get("use_site", PROJECT.is_file()):
+        project = PROJECT
+    default = SITE / "catalog" if (SITE / "catalog").is_dir() else ROOT / "config" / "example"
+    previous = Path(config.get("region", default))
+    if not project:
+        return (args.region or previous).resolve(strict=True), False
+
+    # Never replace an edited catalog. Reuse an identical import on a normal restart.
+    project = project.resolve(strict=True)
+    with tempfile.TemporaryDirectory(dir=HOME) as temp:
+        generated = Path(temp) / "region"
+        build(project, generated)
+        files = list(generated.iterdir())
+        if (previous.is_dir() and {f.name for f in previous.iterdir()} == {f.name for f in files}
+                and all((previous / f.name).is_file() and filecmp.cmp(f, previous / f.name, shallow=False)
+                        for f in files)):
+            return previous.resolve(), project == PROJECT.resolve()
+        # The scanner runs as an unprivileged user inside the container.
+        # The host's private parent remains accessible only to the operator.
+        generated.chmod(0o755)
+        for file in files:
+            file.chmod(0o644)
+        region = Path(tempfile.mkdtemp(prefix="import-", dir=HOME)) / "region"
+        generated.rename(region)
+        return region, project == PROJECT.resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--project", type=Path, help="Import a local project.json, CSV and map files")
     source.add_argument("--region", type=Path, help="Use an existing catalog directory")
-    parser.add_argument("--receiver", type=Path, help="Build and run Rust Turbine with this radio YAML")
+    source.add_argument("--init", action="store_true", help="Copy starter files into an empty site/ and exit")
+    parser.add_argument("--receiver", type=Path, nargs="?", const=SITE / "turbine" / "radio.yaml",
+                        help="Run Turbine with an optional YAML path (default site/turbine/radio.yaml)")
     parser.add_argument("--usb-device", type=Path, help="Linux only, run the receiver in Docker with this USB device")
     parser.add_argument("--stop", action="store_true", help="Stop the home stack without deleting data")
     parser.add_argument("--check", action="store_true", help="Validate the region without starting services")
     parser.add_argument("--no-build", action="store_true", help="Use an existing local scanner image")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.init:
+        if args.stop or args.receiver or args.usb_device or args.check or args.no_build:
+            parser.error("Run --init by itself")
+        init_site()
+        return
     HOME.mkdir(exist_ok=True)
     config = load(STATE) if STATE.exists() else {}
     if not shutil.which("docker"):
@@ -64,20 +116,7 @@ def main():
             run(*compose, "down", "--remove-orphans")
         return
     credentials = keys()
-    default = ROOT / "site" / "catalog"
-    if not default.exists():
-        default = ROOT / "config" / "example"
-    region = args.region or Path(config.get("region", default))
-    if args.project:
-        # Never overwrite an edited catalog, even on a failed refresh.
-        region = Path(tempfile.mkdtemp(prefix="import-", dir=HOME)) / "region"
-        build(args.project.resolve(), region)
-        # The mount is read-only for the non-root container user. Its private
-        # parent keeps these files inaccessible to other host accounts.
-        region.chmod(0o755)
-        for file in region.iterdir():
-            file.chmod(0o644)
-    region = region.resolve(strict=True)
+    region, use_site = select_region(args, config)
     for file in ["systems.json", "region.json"]:
         if not (region / file).is_file():
             parser.error(f"Missing {region / file}")
@@ -114,7 +153,10 @@ def main():
     else:
         run(*compose, "logs", "--tail", "30", "scanner", env=env)
         raise RuntimeError("The scanner did not pass its health check")
-    write(STATE, {"region": str(region)})
+    state = {"region": str(region)}
+    if use_site or PROJECT.exists():
+        state["use_site"] = use_site
+    write(STATE, state)
     print(f"Open {url}   •   Catalog at {region}", flush=True)
     print(f"Local credentials are in {ENV}. Keep this file private.", flush=True)
     if args.usb_device:

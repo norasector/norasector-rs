@@ -1,10 +1,9 @@
 **
-!backend/
 !backend/Cargo.*
 !backend/src/**
-!web/
 !web/index.html
 !web/package*.json
+!web/tsconfig.json
 !web/*.ts
 !web/*.js
 !web/public/**

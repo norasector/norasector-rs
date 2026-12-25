@@ -1,6 +1,6 @@
 # Build a local radio catalog
 
-Start with [River County](../examples/river/project.json). Keep a copy of source files, dates, attributions and field mapping decisions in an ignored directory such as `local/my-area/`. A project points at files relative to its own directory. You can rebuild the catalog when a dispatch channel or precinct changes.
+Run `./setup --init` once to copy [River County](../examples/river/project.json) into [site/](../site/START_HERE.md). Keep a copy of source files, dates, attributions and field mapping decisions with your site. A project points at files relative to its own directory. You can rebuild the catalog when a dispatch channel or precinct changes.
 
 ## 1. Identify the radio system
 
@@ -36,7 +36,7 @@ Decimal,Alpha Tag,Mode,Description,Tag,Category
 ```sh
 python3 - <<'PY'
 import json
-with open('local/my-area/beats.geojson') as source:
+with open('site/beats.geojson') as source:
     features = json.load(source)['features']
 print(len(features), sorted({str(f['properties']['precinct']) for f in features}))
 PY
@@ -65,7 +65,7 @@ Use a plain list such as `"tgids":[103]` when every polygon uses one channel. An
 ## 5. Validate and switch
 
 ```sh
-python3 tools/region.py local/my-area/project.json local/catalog-v1
+python3 tools/region.py site/project.json local/catalog-v1
 ./setup --region local/catalog-v1 --check
 ./setup --region local/catalog-v1
 curl http://127.0.0.1:8090/api/region
@@ -74,11 +74,11 @@ curl http://127.0.0.1:8090/systems/42/layers/police
 
 The importer writes `region.json`, `systems.json` and one `<system>-<layer>.json` per map. It refuses to overwrite a directory. Compare source feature counts to the combined zone counts. Click a polygon in the scanner, check its channel links, and tune one. Green marks tuned areas, blue shows activity, orange means both and pink shows playback.
 
-For a one-command refresh use `./setup --project local/my-area/project.json`. It creates a new catalog under `local/import-*/region` and remembers it after startup. Switch back with `./setup --region local/catalog-v1`. Keep edits in source files so the next refresh reproduces them.
+For a one-command refresh use `./setup --project site/project.json`. It writes changed catalogs under `local/import-*/region` and remembers the selection after startup. Subsequent `./setup` runs automatically import edits to the site project. Switch back with `./setup --region local/catalog-v1`. Keep edits in source files so the next refresh reproduces them.
 
 ## With a coding agent
 
-- `$norasector-channels Import local/my-area/channels.csv for system 42, keep my starter packs and report any newly encrypted or missing channels.`
-- `$norasector-maps Inspect local/my-area/beats.geojson. Label by beat and match precinct using my dispatch table. Report unmapped values before activating.`
+- `$norasector-channels Import site/channels.csv for system 42, keep my starter packs and report any newly encrypted or missing channels.`
+- `$norasector-maps Inspect site/beats.geojson. Label by beat and match precinct using my dispatch table. Report unmapped values before activating.`
 
 The skills use local files. No API key for the data provider is required. Keep unlicensed exports, your receiver configuration and private deployment files out of pull requests.
