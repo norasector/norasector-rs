@@ -196,7 +196,8 @@ fn channels(path: &str) -> Option<BTreeSet<(i32, i32)>> {
     for group in link.strip_prefix('s')?.split('s') {
         let (system, tgids) = group.split_once('c')?;
         let id = positive(system)?;
-        for tg in tgids.split('c') {
+        // Older clients join channel tokens with underscores (s939c109_c111).
+        for tg in tgids.replace("_c", "c").split('c') {
             result.insert((id, positive(tg)?));
         }
     }
@@ -454,6 +455,15 @@ mod tests {
         assert_eq!(page_size(500, i32::MAX, 1000, false), 0);
         assert_eq!(page_size(500, 1000, 1000, true), 500);
     }
+    #[test]
+    fn legacy_channel_separators() {
+        let expected = BTreeSet::from([(939, 109), (939, 111), (2508, 59208)]);
+        assert_eq!(channels("s939c109_c111_c109s2508c59208"), Some(expected));
+        for bad in ["s939c109_", "s939c10_9", "s939c109__c111", "s939c109_c"] {
+            assert!(channels(bad).is_none());
+        }
+    }
+
     #[test]
     fn multi_system_links() {
         assert_eq!(channels("S939c205c205c207s2508c59208").unwrap().len(), 3);
