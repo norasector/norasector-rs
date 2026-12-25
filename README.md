@@ -1,8 +1,10 @@
 # NoraSector
 
-**Turn a Mac mini and a USB radio into a live scanner. Listen at home or broadcast over the internet.**
+**Capture it all. Listen your way.**
 
-One radio can serve many listeners. You can follow fire dispatch while a friend listens to the north precinct. Each of you picks your own channels in a browser. Pin a priority channel, see which dispatch areas are active on the map, or replay a call you missed.
+NoraSector captures simultaneous, unencrypted P25 calls across the slice of spectrum your radio covers. It keeps each talkgroup separate, so everyone gets their own scanner in a browser.
+
+Say fire dispatch and the north precinct start talking at the same time. You follow the fire call. Your neighbor hears the precinct. With recording enabled, either of you can go back and hear the other call, even if you weren’t tuned to that channel.
 
 **[Run it all on your Mac mini](#run-it-all-on-your-mac-mini)**
 
