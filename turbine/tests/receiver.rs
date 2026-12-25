@@ -4,12 +4,12 @@ use prost::Message;
 use std::{f64::consts::TAU, ffi::c_void, fs, net::UdpSocket, process::Command, time::Duration};
 use uuid::Uuid;
 
-fn iq() -> Vec<u8> {
+fn iq(both: bool) -> Vec<u8> {
     let frames: Vec<_> = include_str!("data/p25.dibits")
         .lines()
         .map(str::as_bytes)
         .collect();
-    let carriers = [200000., -212500.].map(|freq| {
+    let carriers = [200000., -212500., 300000.].map(|freq| {
         (0..80)
             .map(|i| {
                 let (s, c) = (TAU * freq * i as f64 / 1e6).sin_cos();
@@ -32,7 +32,13 @@ fn iq() -> Vec<u8> {
             }
             last = j;
         }
-        let z = (phase[0] * carriers[0][i % 80] + phase[1] * carriers[1][i % 80]) * 45.;
+        let z = phase[0] * carriers[0][i % 80] + phase[1] * carriers[1][i % 80];
+        // A second site advertising the same call on a distinct control.
+        let z = if both {
+            (z + phase[0] * carriers[2][i % 80]) * 35.
+        } else {
+            z * 45.
+        };
         raw.extend([z.re as i8 as u8, z.im as i8 as u8]);
     }
     raw
@@ -70,6 +76,29 @@ unsafe extern "C" {
 }
 #[test]
 fn phase_one_to_udp() {
+    run(&iq(false), 851537500, None);
+}
+
+#[test]
+fn same_packets_and_recording_when_both_sites_carry_the_call() {
+    let input = iq(true);
+    let primary = run(&input, 851537500, None);
+    let dual = run(&input, 851537500, Some(851637500));
+    assert_eq!(primary, dual);
+}
+
+#[test]
+fn fallback_only_audio_survives_end_of_input() {
+    let input = iq(false);
+    let direct = run(&input, 851537500, None);
+    let backup = run(&input, 851637500, Some(851537500));
+    assert_eq!(direct, backup);
+}
+
+fn run(input: &[u8], primary: i64, fallback: Option<i64>) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let extra = fallback
+        .map(|f| format!("   fallback_control_freqs: [{f}]\n"))
+        .unwrap_or_default();
     let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
     fs::create_dir(&dir).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -78,7 +107,7 @@ fn phase_one_to_udp() {
         .unwrap();
     let port = socket.local_addr().unwrap().port();
     let config = dir.join("rx.yaml");
-    fs::write(dir.join("iq"), iq()).unwrap();
+    fs::write(dir.join("iq"), input).unwrap();
     fs::write(
         &config,
         format!(
@@ -89,8 +118,8 @@ output_rate: 24000
 systems:
  - id: 939
    system_type: p25
-   control_freqs: [851537500]
-output_destinations:
+   control_freqs: [{primary}]
+{extra}output_destinations:
  - host: 127.0.0.1
    port: {port}
 recording:
@@ -107,6 +136,18 @@ recording:
 
     let logs = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{logs}");
+    if let Some(f) = fallback {
+        assert!(
+            logs.contains(&format!("TSBK decoded frequency={f} ")),
+            "{logs}"
+        );
+        assert_eq!(
+            logs.contains("P25 fallback selected"),
+            f == 851537500,
+            "{logs}"
+        );
+    }
+    let mut packets = vec![];
     let mut err = 0;
     let dec = unsafe { opus_decoder_create(24000, 1, &mut err) };
     assert_eq!(err, 0);
@@ -138,6 +179,7 @@ recording:
         };
         assert_eq!(count as i64 * 1000000 / 24000, f.duration as i64);
         energy += pcm[..count as usize].iter().map(|x| x * x).sum::<f32>();
+        packets.push(f.opus);
         us += f.duration;
         seq += 1;
     }
@@ -149,12 +191,14 @@ recording:
     for _ in 0..3 {
         day = fs::read_dir(day).unwrap().next().unwrap().unwrap().path();
     }
-    let wav = fs::read_dir(day)
+    let files: Vec<_> = fs::read_dir(day)
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|v| v == "wav"))
-        .unwrap();
+        .filter(|p| p.extension().is_some_and(|v| v == "wav"))
+        .collect();
+    assert_eq!(files.len(), 1);
+    let wav = &files[0];
     let timeline: serde_json::Value =
         serde_json::from_slice(&fs::read(wav.with_extension("json")).unwrap()).unwrap();
     assert_eq!(timeline["length_ms"], us / 1000);
@@ -167,10 +211,11 @@ recording:
         8000
     );
     fs::remove_dir_all(&dir).unwrap();
+    (packets, bytes)
 }
 
 /// Optional end-to-end check against the development stack. Uses the same
-/// synthetic IQ as phase_one_to_udp and never opens a physical radio.
+/// synthetic IQ as phase_one_to_udp. Only the fallback site carries the call.
 #[test]
 #[ignore = "requires disposable local API and NORASECTOR_API_KEY"]
 fn upload_to_home() {
@@ -179,7 +224,7 @@ fn upload_to_home() {
     let udp: u16 = env::var("AUDIO_PORT").unwrap().parse().unwrap();
     let dir = env::temp_dir().join(Uuid::new_v4().to_string());
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("iq"), iq()).unwrap();
+    fs::write(dir.join("iq"), iq(false)).unwrap();
     fs::write(
         dir.join("rx.yaml"),
         "playback_location: iq
@@ -189,7 +234,8 @@ output_rate: 24000
 systems:
   - id: 939
     system_type: p25
-    control_freqs: [851537500]
+    control_freqs: [851637500]
+    fallback_control_freqs: [851537500]
 ",
     )
     .unwrap();

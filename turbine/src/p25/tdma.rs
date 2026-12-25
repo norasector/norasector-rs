@@ -272,19 +272,25 @@ impl Slot {
         let d = self.decoder.get_or_insert_with(Default::default);
         let mut pcm = [0.; 640];
         let len = if last { 320 } else { 640 };
+        let mut rejected = 0;
         for (chunk, off) in pcm[..len]
             .as_chunks_mut::<160>()
             .0
             .iter_mut()
             .zip([11, 48, 96, 133])
         {
-            if let Some(frame) = d.decode(fec::ambe(&b[off..off + 36])) {
+            let ambe = fec::ambe(&b[off..off + 36]);
+            rejected += usize::from(ambe.is_none());
+            if let Some(frame) = d.decode(ambe) {
                 chunk.copy_from_slice(&frame);
             }
         }
         debug!(
-            "TDMA speech tg={} src={} samples={len}",
-            self.grant.group, self.src
+            "TDMA speech tg={} src={} samples={len} freq={} ambe_frames={} ambe_rejected={rejected}",
+            self.grant.group,
+            self.src,
+            self.grant.freq,
+            len / 160
         );
         self.emit(&pcm[..len], rate, out);
         if self.blocked {

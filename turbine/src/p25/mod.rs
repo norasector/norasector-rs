@@ -2,6 +2,7 @@ mod control;
 mod fec;
 mod frame;
 mod modem;
+mod sites;
 mod tdma;
 mod vocoder;
 
@@ -71,7 +72,21 @@ impl Carrier {
     }
 }
 
-pub struct Receiver {
+pub fn receiver(
+    band: Band,
+    sys: &System,
+    metrics: crate::metrics::Metrics,
+) -> Box<dyn RadioSystem> {
+    let primary = Receiver::new(band, sys.id, &sys.control_freqs, metrics.clone());
+    if sys.fallback_control_freqs.is_empty() {
+        Box::new(primary)
+    } else {
+        let fallback = Receiver::new(band, sys.id, &sys.fallback_control_freqs, metrics);
+        Box::new(sites::Pair::new(primary, fallback))
+    }
+}
+
+struct Receiver {
     metrics: crate::metrics::Metrics,
     band: Band,
     id: u32,
@@ -84,17 +99,13 @@ pub struct Receiver {
     assignments: u64,
 }
 impl Receiver {
-    pub fn new(band: Band, sys: &System, metrics: crate::metrics::Metrics) -> Self {
+    fn new(band: Band, id: u32, controls: &[i64], metrics: crate::metrics::Metrics) -> Self {
         Self {
             band,
-            id: sys.id,
+            id,
             metrics,
             now: 0,
-            controls: sys
-                .control_freqs
-                .iter()
-                .map(|&f| Control::new(band, f))
-                .collect(),
+            controls: controls.iter().map(|&f| Control::new(band, f)).collect(),
             plan: Plan::default(),
             grants: vec![],
             voice: vec![],
@@ -225,12 +236,7 @@ mod tests {
             rate: 12000000,
             output: 24000,
         };
-        let sys = System {
-            id: 2508,
-            control_freqs: vec![774031250],
-            system_type: "p25".into(),
-        };
-        Receiver::new(band, &sys, Default::default())
+        Receiver::new(band, 2508, &[774031250], Default::default())
     }
     #[test]
     fn muted_grants_survive_updates_and_share_a_carrier() {

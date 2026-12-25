@@ -1,0 +1,16 @@
+# Fictional P25 example. Replace the frequencies with your site's values in Hz.
+device: hackrf
+sample_rate: 12000000
+center_freq: 852000000
+hackrf_filter_bandwidth: 6000000
+output_rate: 24000
+output_destinations:
+  - host: 127.0.0.1
+    port: 8642
+systems:
+  - id: 42
+    name: River P25
+    system_type: p25
+    control_freqs: [854000000, 854250000]
+    # Optional second site on this same system and within the same capture.
+    # fallback_control_freqs: [851500000, 852500000]

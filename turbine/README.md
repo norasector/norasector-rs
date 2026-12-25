@@ -5,7 +5,7 @@ simulcast systems. It follows the broadcast band plan and can receive
 several voice carriers within one SDR capture. The receiver, modem, error
 correction, and IMBE and AMBE-2250 decoders are written in Rust.
 
-This copy is based on Rust Turbine revision `b7bb63610e66a036bf60f1b270ae6e91036c22d6` with NoraSector home integration. See [LICENSE](LICENSE).
+This copy is based on Rust Turbine revision `17ea22ec458c7a4a24b02ce8fd30f0742fc4d9c5` with NoraSector home integration. See [LICENSE](LICENSE).
 
 This port follows [Go Turbine at 0695486](https://github.com/norasector/turbine/tree/0695486032985b27cea064b2e71c1f654abe150f).
 [WSP replay results](PERFORMANCE.md) include a comparison of the Opus
@@ -50,6 +50,7 @@ in Hz. Keep control channels at least 25 kHz inside each capture edge.
 | --- | --- |
 | `device` | `hackrf` by default, `rtlsdr` with `rtlsdr_device_index`, or `file` |
 | `lna_gain`, `vga_gain`, `rf_amp_enabled` | HackRF defaults to 32 dB LNA for a zero or omitted value, device VGA default, and RF amp on |
+| `hackrf_filter_bandwidth` | Optional analog filter width in Hz. Defaults to `sample_rate`. Choose a supported width that covers the control and voice channels, with room at both edges. |
 | `sample_rate`, `center_freq` | One wideband input, 200 kS/s minimum, up to 20 MS/s for HackRF or file, 2 MS/s for RTL-SDR |
 | `systems` | Unique positive `id`, `system_type: p25` and one or more `control_freqs` per system |
 | `output_rate` | Mono PCM at 8000, 12000, 16000, 24000 or 48000 Hz |
@@ -58,6 +59,39 @@ in Hz. Keep control channels at least 25 kHz inside each capture edge.
 | `playback_location` | Replay signed, interleaved 8-bit HackRF IQ in real time, overriding `device` |
 | `recording` | Optional call recording and delivery, described below |
 | `influxdb` | Optional `host`, `organization` and `bucket` for InfluxDB v2 receiver metrics |
+
+### Two P25 sites on one receiver
+
+Each `control_freqs` list describes the primary and alternate controls
+for one site. To add a second site for the same system, set
+`fallback_control_freqs` as shown in the [HackRF example](../examples/river/hackrf.yaml).
+Use the second site's control channels and keep the two lists distinct.
+All control and voice carriers must fit in the same capture. Each site
+tracks its own control lock, channel assignments and voice decoders.
+Both run in parallel, so budget CPU for both sets of carriers.
+
+The first decoded audio on a talkgroup starts a selection window.
+Primary audio passes immediately. Fallback audio waits 250 ms, giving
+the primary time to start the same call. Once a site supplies audio,
+the receiver sticks with it until that site goes quiet on the talkgroup
+for 600 ms. Different groups can use different sites simultaneously.
+Both the streamer and recorder receive the same selected PCM, with
+the original system and talkgroup IDs. Omit the fallback list to run
+only one site without buffering.
+
+This is a fixed preference. A weak primary can still win if it produces
+audio, and switching sites after a long gap can omit part of a call.
+The receiver does not align or combine individual speech frames across
+sites. Use `--debug` to see `P25 fallback selected` messages. The
+site-specific decode logs include bursts discarded during selection.
+
+### Checking reception
+
+Start with the control and voice carriers inside the analog filter.
+Use `--debug` to compare Phase II voice errors across carriers. In debug logs,
+`ambe_rejected` counts frames rejected before concealment out of
+`ambe_frames` in each decoded speech burst. A burst lost before framing
+contributes to neither count.
 
 Use `--capture new.cs8` to save IQ while decoding. It requires a new path.
 At 12 MS/s a capture consumes 24 MB per second. Stop with Ctrl-C. For
@@ -77,6 +111,22 @@ sequence counter and pacing deadline. Speech originates at 8 kHz.
 The encoder uses narrowband and 5% expected packet loss. Normal packets
 are 40 ms. A source change, idle flush or end of input can also produce
 a 20 ms packet.
+
+### macOS live streaming
+
+For live audio under a macOS LaunchAgent, put this setting at the top
+level of its plist. It helped the receiver meet 40 ms packet deadlines
+on Apple Silicon. A foreground run from Terminal needs no plist.
+
+```xml
+<key>ProcessType</key>
+<string>Interactive</string>
+```
+
+Watch for `UDP backlog, dropping audio` in stderr. The shutdown line
+`stream dropped=0` covers a separate queue. The [replay tool](PERFORMANCE.md#repeat-with-a-new-capture)
+reports packet timing errors per talkgroup, gaps of at least 230 ms
+and UDP backlog drops. Compare the same IQ capture across runs.
 
 ### Recording
 
@@ -140,13 +190,14 @@ let scrambled noise through. No encrypted voice is decrypted.
 SmartNet, the legacy SmartNet visualization server and C4FM are outside
 this port. P25 uses fixed on-air rates. Legacy YAML fields such as
 `symbol_rate` and `voice_bandwidth` are accepted for compatibility.
-Physical RTL-SDR reception has not been validated on aether.
+Physical RTL-SDR reception has not been validated on the test Mac.
 
 `make test` runs formatting checks, Clippy and the test suite. The tests
 cover damaged signaling, adjacent clear and encrypted slots, OP25 sample
 vectors, transfer boundaries, source changes, every output rate, a
-two-carrier IQ replay through a real UDP socket and Opus decoder, local
-recording, retry after an HTTP failure and InfluxDB batching.
+multi-carrier IQ replay through a real UDP socket and Opus decoder,
+site selection with overlapping and missing calls, local
+recording, retry after an HTTP failure, InfluxDB batching and UDP pacing.
 
 ## License and attribution
 

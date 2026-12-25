@@ -20,6 +20,8 @@ pub struct System {
     pub id: u32,
     pub system_type: String,
     pub control_freqs: Vec<i64>,
+    #[serde(default)]
+    pub fallback_control_freqs: Vec<i64>,
 }
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -34,6 +36,7 @@ pub struct Config {
     pub influxdb: Influx,
     pub device: String,
     pub hackrf_serial: String,
+    pub hackrf_filter_bandwidth: Option<u32>,
     pub lna_gain: u32,
     pub vga_gain: u32,
     pub rf_amp_enabled: Option<bool>,
@@ -145,6 +148,23 @@ impl Config {
             "unsupported output_rate"
         );
         ensure!(!c.systems.is_empty(), "no systems configured");
+        let mut coverage = c.band();
+        if c.device == "hackrf"
+            && let Some(bw) = c.hackrf_filter_bandwidth
+        {
+            // Supported analog widths up to our 20 MS/s limit. Keep the
+            // input sample rate unchanged for decimation and timestamps.
+            const WIDTHS: &[u32] = &[
+                1_750_000, 2_500_000, 3_500_000, 5_000_000, 5_500_000, 6_000_000, 7_000_000,
+                8_000_000, 9_000_000, 10_000_000, 12_000_000, 14_000_000, 15_000_000, 20_000_000,
+            ];
+            ensure!(
+                WIDTHS.contains(&bw) && bw <= c.sample_rate,
+                "unsupported hackrf_filter_bandwidth {bw} for sample rate {}",
+                c.sample_rate
+            );
+            coverage.rate = bw;
+        }
         let mut ids = HashSet::new();
         for s in &c.systems {
             ensure!(
@@ -153,9 +173,15 @@ impl Config {
                 s.id
             );
             ensure!(!s.control_freqs.is_empty(), "missing control frequencies");
-            for &f in &s.control_freqs {
+            let mut controls = HashSet::new();
+            for &f in s.control_freqs.iter().chain(&s.fallback_control_freqs) {
                 ensure!(
-                    c.band().contains(f),
+                    controls.insert(f),
+                    "duplicate control frequency {f} for system {}",
+                    s.id
+                );
+                ensure!(
+                    coverage.contains(f),
                     "control frequency {f} outside capture bandwidth"
                 );
             }
@@ -166,6 +192,56 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hackrf_filter() {
+        let stock = Config::parse(include_str!("../../examples/river/radio.yaml")).unwrap();
+        assert_eq!(stock.hackrf_filter_bandwidth, None);
+        let hackrf = include_str!("../../examples/river/hackrf.yaml");
+        let with_filter = |bw: u32| {
+            hackrf.replace(
+                "hackrf_filter_bandwidth: 6000000",
+                &format!("hackrf_filter_bandwidth: {bw}"),
+            )
+        };
+        let narrow = Config::parse(hackrf).unwrap();
+        assert_eq!(narrow.hackrf_filter_bandwidth, Some(6_000_000));
+        assert_eq!(narrow.band().rate, 12_000_000);
+        for bw in [0, 3_500_000, 6_500_000, 14_000_000] {
+            assert!(Config::parse(&with_filter(bw)).is_err());
+        }
+        // IQ playback has no analog filter to configure.
+        assert!(
+            Config::parse(&format!(
+                "{}\nplayback_location: demo.cs8",
+                with_filter(3_500_000)
+            ))
+            .is_ok()
+        );
+    }
+    #[test]
+    fn independent_site_controls() {
+        let hackrf = include_str!("../../examples/river/hackrf.yaml");
+        let with_backup = |freqs: &str| {
+            hackrf.replace(
+                "    control_freqs:",
+                &format!("    fallback_control_freqs: [{freqs}]\n    control_freqs:"),
+            )
+        };
+        assert!(
+            Config::parse(hackrf).unwrap().systems[0]
+                .fallback_control_freqs
+                .is_empty()
+        );
+        let paired = Config::parse(&with_backup("851500000, 852500000")).unwrap();
+        assert_eq!(paired.systems[0].control_freqs, [854000000, 854250000]);
+        assert_eq!(
+            paired.systems[0].fallback_control_freqs,
+            [851500000, 852500000]
+        );
+        for invalid in ["854000000", "851500000,851500000", "856000000"] {
+            assert!(Config::parse(&with_backup(invalid)).is_err());
+        }
+    }
     #[test]
     fn validation() {
         let yaml = include_str!("../../examples/river/radio.yaml");

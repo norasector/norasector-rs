@@ -156,7 +156,10 @@ fn hackrf(cfg: &Config, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<
         )?;
         check(
             "filter",
-            hackrf_set_baseband_filter_bandwidth(dev, cfg.sample_rate),
+            hackrf_set_baseband_filter_bandwidth(
+                dev,
+                cfg.hackrf_filter_bandwidth.unwrap_or(cfg.sample_rate),
+            ),
         )?;
         check(
             "amp",

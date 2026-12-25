@@ -42,6 +42,38 @@ def fields(data):
     return result
 
 
+class Pacing:
+    """Measure arrivals at the UDP socket, independently of sender timestamps."""
+
+    def __init__(self):
+        self.last = {}
+        self.errors_us = []
+        self.gaps = 0
+
+    def observe(self, key, arrival_us, duration_us):
+        previous = self.last.get(key)
+        self.last[key] = (arrival_us, duration_us)
+        if previous is None:
+            return
+        when, expected = previous
+        interval = arrival_us - when
+        # Exclude gaps between calls from the pacing distribution. A long
+        # stall also crosses this threshold, so report these separately.
+        if interval >= 230_000:
+            self.gaps += 1
+        else:
+            self.errors_us.append(abs(interval - expected))
+
+    def summary(self):
+        errors = sorted(self.errors_us)
+        result = {"intervals": len(errors), "gaps_ge_230ms": self.gaps}
+        for pct in (50, 95, 99):
+            result[f"abs_error_p{pct}_ms"] = (
+                errors[(len(errors) - 1) * pct // 100] / 1000 if errors else None
+            )
+        return result
+
+
 def run(args):
     os.umask(0o077)
     config = Path(args.radio).read_text()
@@ -55,6 +87,7 @@ def run(args):
     if not args.live:
         config += "playback_location: " + json.dumps(str(Path(args.iq).resolve())) + "\n"
     last, seq, counts = {}, {}, collections.Counter()
+    pacing = Pacing()
     payloads = {}
     with tempfile.TemporaryDirectory() as tmp, open(args.label+".log", "wb") as log:
         path = Path(tmp) / "test.yaml"
@@ -72,6 +105,7 @@ def run(args):
                     deadline = None
                 try:
                     data = sock.recv(65535)
+                    arrival_us = time.monotonic_ns() // 1000
                 except socket.timeout:
                     pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
                     if pid:
@@ -82,6 +116,7 @@ def run(args):
                     raise ValueError("bad framing")
                 p = fields(data[2:])
                 key = p[1], p[2]
+                pacing.observe(key, arrival_us, p[4])
                 ts = fields(p[5])
                 timestamp = ts[1]*10**9 + ts.get(2, 0)
                 if timestamp <= last.get(key, 0):
@@ -108,6 +143,8 @@ def run(args):
                    cpu_seconds=round(cpu,3), cpu_percent=round(100*cpu/elapsed,2),
                    peak_mib=round(usage.ru_maxrss/(1048576 if sys.platform=="darwin" else 1024),2),
                    blocks=raw.count(b"P25 TSBK decoded"), grants=raw.count(b"group voice channel grant"),
+                   pacing=pacing.summary(),
+                   udp_backlog_drops=raw.count(b"UDP backlog, dropping audio"),
                    tdma=raw.count(b"TDMA speech"), groups=len(seq), **counts)
     summary["audio_digest"] = hashlib.sha256(b"".join(str(k).encode()+payloads[k].digest()
                                                        for k in sorted(seq))).hexdigest()

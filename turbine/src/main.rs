@@ -15,6 +15,7 @@ use audio::{Audio, Resampler};
 /// signed IQ buffer across systems and fans their tagged PCM out to sinks.
 trait RadioSystem: Send {
     fn process(&mut self, iq: &[u8], out: &mut Vec<Audio>);
+    fn flush(&mut self, _out: &mut Vec<Audio>) {}
     fn report(&self);
 }
 
@@ -111,7 +112,7 @@ fn main() -> Result<()> {
     let mut systems: Vec<Box<dyn RadioSystem>> = vec![];
     for s in &cfg.systems {
         match s.system_type.as_str() {
-            "p25" => systems.push(Box::new(p25::Receiver::new(cfg.band(), s, metrics.clone()))),
+            "p25" => systems.push(p25::receiver(cfg.band(), s, metrics.clone())),
             other => bail!("unsupported system type {other}"),
         }
     }
@@ -137,17 +138,7 @@ fn main() -> Result<()> {
         "starting {} center={} rate={}",
         cfg.device, cfg.center_freq, cfg.sample_rate
     );
-    let result = input::run(&cfg, |iq| {
-        pairs += iq.len() as u64 / 2;
-        if let Some(f) = file.as_mut() {
-            f.write_all(iq)?;
-        }
-        if raw_only {
-            return Ok(());
-        }
-        for s in &mut systems {
-            s.process(iq, &mut buffer);
-        }
+    let mut publish = |buffer: &mut Vec<Audio>| -> Result<()> {
         for a in buffer.drain(..) {
             segments += 1;
             samples += a.samples.len();
@@ -164,7 +155,24 @@ fn main() -> Result<()> {
             ));
         }
         Ok(())
+    };
+    let result = input::run(&cfg, |iq| {
+        pairs += iq.len() as u64 / 2;
+        if let Some(f) = file.as_mut() {
+            f.write_all(iq)?;
+        }
+        if raw_only {
+            return Ok(());
+        }
+        for s in &mut systems {
+            s.process(iq, &mut buffer);
+        }
+        publish(&mut buffer)
     });
+    for system in &mut systems {
+        system.flush(&mut buffer);
+    }
+    let tail = publish(&mut buffer);
     let mut errors = vec![];
     for output in outputs {
         if let Err(err) = output.finish() {
@@ -183,5 +191,5 @@ fn main() -> Result<()> {
     if let Some(err) = errors.pop() {
         return Err(err);
     }
-    result
+    result.and(tail)
 }
