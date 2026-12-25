@@ -2,17 +2,26 @@
 
 ## ARM64 mixer benchmark
 
-On an Apple M1 the optimized build used **34.2% less receiver CPU time**
-than NoraSector `b6a9d8b` on the same 39.99 seconds of 12 MS/s P25 input.
-The two optimized replays took 10.42 and 11.16 CPU seconds. The four
-baseline replays took 15.39 to 17.22 seconds. Both live receivers kept
-running while one replay at a time sent 24 kHz audio over loopback.
+On an Apple M1, NoraSector `623b110` used **32.5% less receiver CPU time**
+than the preceding Rust release and **64.5% less** than the former production
+Go binary. Each replay processed the same 39.99 seconds of 12 MS/s P25 input.
+Both live receivers kept running while one replay at a time sent 24 kHz audio
+over loopback.
 
 | Build | Runs | Mean CPU seconds | Peak MiB | p95 packet interval error, ms |
 | --- | ---: | ---: | ---: | ---: |
+| Former production Go | 2 | 31.14 | 27.80 | 3.02–3.71 |
+| Rust before scheduling changes (`b7bb636`) | 1 | 28.29 | 8.25 | 8.26 |
 | Scalar mixer in `b6a9d8b` | 4 | 16.38 | 8.09 | 8.75–9.05 |
 | NEON with one coefficient per sample | 2 | 11.93 | 8.06 | 8.19–8.64 |
-| NEON with both rotations precomputed | 2 | 10.79 | 8.41 | 8.93–9.07 |
+| NEON with both rotations precomputed (`623b110`) | 3 | 11.06 | 8.41 | 8.36–9.07 |
+
+The deployed Rust binary took 10.42, 11.16 and 11.59 CPU seconds. The
+previous Rust release took 15.39 to 17.22 seconds. The Go executable
+reported local changes on top of `11e83be` and had SHA-256
+`efaca259da2466af2da2fde69c6e4cedb6edc0414945714ba3cf770e4089561d`.
+Go had lower packet spacing error at p95. At p99, Go measured
+17.04–17.75 ms and the deployed Rust build measured 13.38–14.36 ms.
 
 Every run decoded 1,598 control blocks, 514 grants and 721 speech bursts.
 All 1,306 packets matched across seven talkgroups, including the source
@@ -32,8 +41,7 @@ In a separate M4 Max stress test, eight logical systems decoded the same
 3.06-second sample repeated six times. All 7,112 packets matched. The
 extra tables increased peak memory from 12.56 to 14.14 MiB. Timing varied,
 including one optimized run with a 39.88 ms p99 interval error. The next
-two runs measured 4.46 and 4.66 ms. The M1 single-system replays measured 13.38 to
-14.21 ms at p99 with the new build.
+two runs measured 4.46 and 4.66 ms.
 
 ## P25 scheduling and mixer benchmark
 
