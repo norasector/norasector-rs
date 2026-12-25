@@ -32,6 +32,7 @@ let reconnecting = false;
 let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
 let cachedIceServers: RTCIceServer[] | undefined;
+let refreshIceAt = 0;
 
 // Callbacks the app registers to know about reconnects
 let onReconnected: (() => void) | null = null;
@@ -139,7 +140,7 @@ function scheduleReconnect(reason: string) {
   }, 1000);
 }
 
-function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnection {
+function createPeerConnection(iceServers?: RTCIceServer[]) {
   // NOTE: Do NOT capture getAppState()/getActivityState()/getIncidentsState() in
   // long-lived variables here. Vite HMR re-executes modules, creating fresh $state.
   // Closures holding old references would write to stale state the UI no longer reads.
@@ -150,8 +151,8 @@ function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnection {
   const servers: RTCIceServer[] = iceServers
     ? [...(extraStun ? [{urls: extraStun}] : []), ...iceServers]
     : [{urls: extraStun || 'stun:stun.l.google.com:19302'}];
-  // If the previous path carried audio but stopped delivering SCTP data,
-  // try TURN once. A failed relay handshake falls back to normal ICE.
+  // A failed handshake or stalled control stream gets one relay attempt.
+  // If that fails, go back to normal ICE. Host-only installs always use all.
   const relay = tryRelay && servers.some(({ urls }) => [urls].flat().some(url => /^turns?:/.test(url)));
   tryRelay = false;
   const newPc = new RTCPeerConnection({
@@ -186,6 +187,7 @@ function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnection {
         }, 5000);
         break;
       case 'failed':
+        tryRelay = !relay;
         scheduleReconnect('ICE failed');
         break;
       case 'closed':
@@ -351,7 +353,7 @@ function createPeerConnection(iceServers?: RTCIceServer[]): RTCPeerConnection {
     }
   }
 
-  return newPc;
+  return { peer: newPc, relay };
 }
 
 export async function connect() {
@@ -365,10 +367,14 @@ export async function connect() {
     appState.apiKey = qsKey;
   }
 
-  // Fetch TURN credentials (cache across reconnects — they're typically valid for hours)
-  if (!cachedIceServers) {
+  // The API issues 24-hour TURN credentials. Refresh on reconnect without
+  // interrupting an active listener or fetching credentials on every retry.
+  if (!cachedIceServers || Date.now() >= refreshIceAt) {
     try {
-      cachedIceServers = await getIceServers();
+      const servers = await getIceServers();
+      if (ticket !== epoch) return;
+      cachedIceServers = servers;
+      refreshIceAt = Date.now() + 23 * 60 * 60 * 1000;
     } catch (err) {
       console.warn('Failed to fetch ICE servers, using defaults', err);
     }
@@ -383,7 +389,8 @@ export async function connect() {
     if (ticket !== epoch) return;
     try {
       cleanup();
-      const peer = pc = createPeerConnection(cachedIceServers);
+      const { peer, relay } = createPeerConnection(cachedIceServers);
+      pc = peer;
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
       const answer = await postSdp(offer);
@@ -392,7 +399,11 @@ export async function connect() {
       if (ticket !== epoch) return;
       // If this was a reconnect, notify the app so it can re-tune channels
       if (!dcConnected) {
-        handshakeTimer = setTimeout(() => scheduleReconnect('data channel timeout'), 15000);
+        handshakeTimer = setTimeout(() => {
+          if (peer !== pc || dcConnected) return;
+          tryRelay = !relay;
+          scheduleReconnect('data channel timeout');
+        }, 15000);
       }
       if (wasAlreadyConnected) {
         onReconnected?.();
@@ -415,6 +426,7 @@ export async function connect() {
 
 export function disconnect() {
   epoch++;
+  tryRelay = false;
   const appState = getAppState();
   appState.connectionState = 'disconnected';
   cleanup();

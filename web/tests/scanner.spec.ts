@@ -71,7 +71,17 @@ async function openScanner(page: Page, blocked = false, preload = false) {
       }
       setLocalDescription() {}
       setRemoteDescription() {
+        w.radio.connections++;
+        if (w.radio.stalls > 0) {
+          this.outgoing.readyState = 'connecting';
+          w.radio.stalls--;
+          return;
+        }
         const peer = this as any;
+        w.radio.failIce = () => {
+          peer.iceConnectionState = 'failed';
+          peer.oniceconnectionstatechange();
+        };
         const incoming: any = {};
         w.radio.event = (data: any) => incoming.onmessage({ data: JSON.stringify(data) });
         w.radio.identity = (data: any) => (this.outgoing as any).onmessage({ data: JSON.stringify(data) });
@@ -84,7 +94,6 @@ async function openScanner(page: Page, blocked = false, preload = false) {
         peer.ontrack({ receiver, streams: [new MediaStream()], track: { kind: 'audio' } });
         peer.oniceconnectionstatechange();
         this.outgoing.onopen();
-        w.radio.connections++;
       }
     };
   }, blocked);
@@ -989,6 +998,38 @@ for (const exit of ['browser back', 'Live tab', 'Go live', 'clip end']) {
     await expect(page.locator('.deck .waveform path')).toHaveAttribute('d', / 18C.* 30$/);
   });
 }
+
+test('a stalled handshake tries TURN once, then goes back to normal ICE', async ({ page }) => {
+  await page.clock.install();
+  await openScanner(page);
+  const attempts = () => page.evaluate(() => (window as any).radio.connections);
+  await expect.poll(attempts).toBe(1);
+  await page.evaluate(() => {
+    const radio = (window as any).radio;
+    radio.stalls = 2;
+    radio.disconnect();
+  });
+  for (const [index, policy] of ['all', 'relay', 'all'].entries()) {
+    if (index > 0) await page.clock.fastForward(16000);
+    await page.clock.fastForward(1100);
+    await expect.poll(attempts).toBe(index + 2);
+    expect(await page.evaluate(() => (window as any).radio.transport)).toBe(policy);
+  }
+  await expect.poll(() => output(page)).toEqual(['live']);
+});
+
+test('a long-lived tab refreshes expired TURN credentials on ICE failure', async ({ page }) => {
+  let fetched = 0;
+  page.on('request', req => { if (new URL(req.url()).pathname === '/ice-servers') fetched++; });
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  await openScanner(page);
+  await page.clock.setFixedTime(now + 86400000);
+  await page.evaluate(() => (window as any).radio.failIce());
+  await expect.poll(() => page.evaluate(() => (window as any).radio.connections)).toBe(2);
+  expect(fetched).toBe(2);
+  expect(await page.evaluate(() => (window as any).radio.transport)).toBe('relay');
+});
 
 test('auto-connect recovers once if the audio track opens without activity updates', async ({ page }) => {
   await openScanner(page);
