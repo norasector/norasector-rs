@@ -68,8 +68,8 @@ destinations. A replay with live destinations can duplicate traffic.
 ### Streaming
 
 Each UDP datagram contains a two-byte little-endian payload length and
-one [turbine-common](https://github.com/norasector/turbine-common)
-`TaggedOpusFrame` protobuf. It identifies the system, talkgroup, source,
+one [TaggedOpusFrame](../protocol/opus_frame.proto) protobuf from
+[turbine-common](https://github.com/norasector/turbine-common). It identifies the system, talkgroup, source,
 duration in microseconds, UTC timestamp, frame number and Opus data.
 
 Each system and talkgroup pair has its own mono Opus VOIP encoder,

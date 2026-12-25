@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-// turbine-common/protobuf TaggedOpusFrame.
+// TaggedOpusFrame in protocol/opus_frame.proto.
 #[derive(Clone, PartialEq, Message)]
 pub struct Packet {
     #[prost(uint32, tag = "1")]
@@ -31,6 +31,16 @@ pub struct Packet {
     pub frame_number: u64,
     #[prost(bytes = "vec", tag = "7")]
     pub data: Vec<u8>,
+}
+
+impl Packet {
+    fn datagram(&self) -> Result<Vec<u8>> {
+        let size = u16::try_from(self.encoded_len()).context("Opus frame exceeds wire length")?;
+        let mut buf = Vec::with_capacity(usize::from(size) + 2);
+        buf.extend_from_slice(&size.to_le_bytes());
+        self.encode(&mut buf)?;
+        Ok(buf)
+    }
 }
 
 #[link(name = "opus")]
@@ -201,9 +211,7 @@ impl Stream {
                     p.tgid = tgid;
                     p.ts = Some((SystemTime::now() - (now - e.next)).into());
                     e.next += Duration::from_micros(p.sample_length_microseconds as u64);
-                    let mut buf = Vec::with_capacity(p.encoded_len() + 2);
-                    buf.extend_from_slice(&(p.encoded_len() as u16).to_le_bytes());
-                    p.encode(&mut buf)?;
+                    let buf = p.datagram()?;
                     let mut success = true;
                     for socket in &self.destinations {
                         if let Err(err) = socket.send(&buf) {
@@ -259,6 +267,25 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_turbine_common_datagram() {
+        let packet = Packet {
+            system_id: 42,
+            tgid: 101,
+            src_id: 77,
+            sample_length_microseconds: 20_000,
+            ts: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 123_456_000,
+            }),
+            frame_number: 1 << 32,
+            data: vec![0xf8, 0xff, 0xfe],
+        };
+        let expected = include_bytes!("../../tests/fixtures/opus-frame.bin");
+        assert_eq!(packet.datagram().unwrap().as_slice(), expected);
+    }
+
     #[test]
     fn source_changes_flush_partial_frames_at_every_rate() {
         for rate in [8000, 12000, 16000, 24000, 48000] {

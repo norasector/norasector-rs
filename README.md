@@ -63,4 +63,4 @@ Already have a receiver? It can send framed Opus to UDP 8642 and upload calls to
 
 [Deploy with Compose or Fly](docs/deployment.md) explains storage, private site overlays, single-machine and split deployments, TURN and worker modes. The optional workers start separately. Speech transcription requires an external transcriber.
 
-The scanner, web UI, setup tools and examples use the [MIT license](LICENSE). [Turbine](turbine/LICENSE) is a separate GPL-3.0-or-later program. See [notices and provenance](NOTICES.md).
+The scanner, web UI, setup tools and examples use the [MIT license](LICENSE). [Turbine](turbine/LICENSE) is a separate GPL-3.0-or-later program. The shared [audio message schema](protocol/opus_frame.proto) retains its [Apache-2.0 license](protocol/LICENSE). See [notices and provenance](NOTICES.md).

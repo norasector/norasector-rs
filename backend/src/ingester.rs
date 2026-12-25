@@ -1,4 +1,4 @@
-//! trunk-recorder datagrams are a little-endian u16 length and a TaggedOpusFrame.
+//! UDP framing is a little-endian u16 length followed by the TaggedOpusFrame in protocol/opus_frame.proto.
 use crate::{bus::Bus, config::number};
 use anyhow::Result;
 use bytes::Bytes;
@@ -131,18 +131,20 @@ pub async fn run(bus: Bus) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn datagrams() {
+    fn rejects_invalid_datagrams() {
         for bad in [&[][..], &[1], &[4, 0, 0], &[1, 0, 255], &[0, 0]] {
             assert!(parse(bad).is_none());
         }
-        // Independent protobuf fixture with a frame number beyond 32 bits.
-        let f = parse(&[
-            18, 0, 8, 171, 7, 16, 9, 24, 12, 48, 128, 128, 128, 128, 16, 58, 3, 1, 2, 3,
-        ])
-        .unwrap();
-        assert_eq!(
-            (f.system_id, f.tgid, f.src_id, f.frame_number),
-            (939, 9, 12, 1 << 32)
-        );
+    }
+
+    #[test]
+    fn receives_turbine_common_datagram() {
+        let frame = parse(include_bytes!("../../tests/fixtures/opus-frame.bin")).unwrap();
+        assert_eq!((frame.system_id, frame.tgid, frame.src_id), (42, 101, 77));
+        assert_eq!(frame.sample_length_microseconds, 20_000);
+        let ts = frame.ts.unwrap();
+        assert_eq!((ts.seconds, ts.nanos), (1_700_000_000, 123_456_000));
+        assert_eq!(frame.frame_number, 1 << 32);
+        assert_eq!(frame.data.as_ref(), &[0xf8, 0xff, 0xfe]);
     }
 }
