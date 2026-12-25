@@ -1061,3 +1061,80 @@ test('map layers, tune links and incident details work while listening', async (
   await page.getByRole('button', { name: 'Recenter map' }).tap();
   expect(await output(page)).toEqual(['live']);
 });
+
+test('speech clarity remembers the choice and processes only the audible source', async ({ page }) => {
+  await page.addInitScript(() => {
+    const w = window as any;
+    const routes = new Set<string>();
+    w.routes = () => [...routes];
+    function source(name: string) {
+      return {
+        connect(node: unknown) {
+          routes.add(node === w.speaker ? 'bypass' : name);
+        },
+        disconnect() {
+          routes.delete(name);
+          routes.delete('bypass');
+        },
+      };
+    }
+    function node() {
+      return { connect(next: unknown) { return next; } };
+    }
+    w.AudioContext = class {
+      state = 'running';
+      destination = w.speaker = {};
+      createMediaStreamSource() { return source('live'); }
+      createMediaElementSource() { return source('replay'); }
+      createBiquadFilter() { return { ...node(), frequency: {}, Q: {}, gain: {} }; }
+      createGain() { return { ...node(), gain: {} }; }
+      createDynamicsCompressor() {
+        return { ...node(), threshold: {}, ratio: {}, knee: {}, attack: {}, release: {} };
+      }
+      async close() {}
+    };
+  });
+  await openScanner(page);
+  const routes = () => page.evaluate(() => (window as any).routes());
+  const menu = page.getByRole('button', { name: 'NoraSector menu' });
+  const check = page.getByRole('checkbox', { name: 'Speech clarity' });
+  const close = page.getByRole('button', { name: 'Close', exact: true });
+  await menu.tap();
+  await expect(check).not.toBeChecked();
+  await check.tap();
+  await close.tap();
+  expect(await routes()).toEqual(['live']);
+  expect(await output(page)).toEqual([]); // no second copy through the native speaker
+  await page.getByRole('button', { name: 'Pause', exact: true }).tap();
+  expect(await routes()).toEqual([]);
+  await page.getByRole('button', { name: 'Play', exact: true }).tap();
+  expect(await routes()).toEqual(['live']);
+  await page.locator('.times button').first().tap();
+  await expect.poll(routes).toEqual(['replay']);
+  await menu.tap();
+  await check.tap();
+  expect(await routes()).toEqual(['bypass']);
+  await check.tap();
+  await close.tap();
+  await page.getByRole('button', { name: 'Go live' }).tap();
+  expect(await routes()).toEqual(['live']);
+  await page.reload();
+  await expect.poll(routes).toEqual(['live']);
+  await menu.tap();
+  await expect(check).toBeChecked();
+  await check.tap();
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('speech clarity falls back to native playback without Web Audio', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('norasector:speech-clarity', '1');
+    (window as any).AudioContext = undefined;
+  });
+  await openScanner(page);
+  expect(await output(page)).toEqual(['live']);
+  await page.locator('.times button').first().tap();
+  await expect.poll(() => output(page)).toEqual(['clip']);
+  await page.getByRole('button', { name: 'Go live' }).tap();
+  expect(await output(page)).toEqual(['live']);
+});

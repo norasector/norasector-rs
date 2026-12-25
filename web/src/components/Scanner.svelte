@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Incident, TuneChannelHandler, SetPriorityHandler } from '../lib/api/types';
   import { onMount, tick } from 'svelte';
-  import { finishReplay, getAudioState } from '../lib/webrtc/audio.svelte';
+  import { finishReplay, getAudioState, setSpeechClarity } from '../lib/webrtc/audio.svelte';
   import { fetchAliases } from '../lib/api/talkers';
   import { getTalkerState } from '../lib/state/talkers.svelte';
   import { getActivityState } from '../lib/state/activity.svelte';
@@ -41,6 +41,7 @@
     onretry: () => void;
   } = $props();
   const activity = getActivityState();
+  const audio = getAudioState();
   onMount(() => {
     const talkers = getTalkerState();
     if (!talkers.aliases.length)
@@ -100,7 +101,7 @@
     if (tab === 'Live') content.scrollTop = top;
   }
   function go(name: string) {
-    if (name === 'Live' && getAudioState().clip) finishReplay();
+    if (name === 'Live' && audio.clip) finishReplay();
     // Consume the entry on explicit navigation too. The popstate handler
     // ignores it once another tab is already selected.
     if (tab === 'Recordings' && name !== tab && history.state?.noraRecordings) history.back();
@@ -228,6 +229,17 @@
         }}
       />
       Connect automatically when I return
+    </label>
+    <label class="flex items-center gap-3 py-3">
+      <input
+        type="checkbox"
+        class="size-5 shrink-0 accent-accent-orange"
+        aria-label="Speech clarity"
+        aria-describedby="clarity-info"
+        checked={audio.speechClarity}
+        onchange={(event) => setSpeechClarity(event.currentTarget.checked)}
+      />
+      <span>Speech clarity<small id="clarity-info" class="block text-neutral-400">Emphasize voices on live radio and replay.</small></span>
     </label>
     <button onclick={() => go('Blotter')}>Blotter · Radio summaries</button>
     <button
