@@ -23,6 +23,8 @@ class Fixtures(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/icao/"):
+            assert self.headers.get("X-Api-Key") == "test-adsb"
+            assert self.path == "/icao/AB12CD"
             self.reply({"ac": [dict(hex="ab12cd", flight=" SAMPLE ", lat=45, lon=-93, alt_baro="ground")]})
         elif self.path == "/locations":
             self.reply([dict(incident_number="F42", latitude="47.5", longitude="-122.1")])
@@ -69,6 +71,8 @@ with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0),
                    SFD_API_URL=url+"/locations", SFD_WEB_URL=url+"/web", INFLUXDBHOST=url, API_URL=url,
                    API_KEY="fixture", MIN_RECORDINGS="2", OLLAMA_URL=url, ANALYZER_INTERVAL="0",
                    SUMMARIZER_INTERVAL="0", PATH=os.environ["PATH"])
+        if mode == "adsb":
+            env["ADSB_API_KEY"] = "test-adsb"
         subprocess.run(["backend/target/debug/norasector",mode],env=env,check=True,timeout=15)
     assert any(a["callsign"]=="SAMPLE" for a in real("/api/aircraft"))
     assert real("/api/aircraft/trails")["AB12CD"][-1]["lon"] == -93

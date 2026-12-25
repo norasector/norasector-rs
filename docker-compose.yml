@@ -76,7 +76,8 @@ services:
       APP_MODE: adsb
       REDISHOST: redis:6379
       CONFIG_DIR: region
-      POLL_INTERVAL: "10"
+      POLL_INTERVAL: ${ADSB_POLL_INTERVAL:-180}
+      ADSB_API_KEY: ${ADSB_API_KEY:-}
     depends_on: [redis]
   scraper:
     <<: *image
