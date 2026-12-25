@@ -1036,6 +1036,8 @@ test('map layers, tune links and incident details work while listening', async (
   ] });
   const markers = page.locator('.incident-marker');
   await expect(markers).toHaveCount(1);
+  await expect(markers.locator('svg')).toHaveCSS('width', '28px');
+  await expect(markers.locator('path')).toHaveAttribute('paint-order', 'stroke');
   await markers.first().tap();
   await expect(page.locator('.incident-popup')).toContainText('First St');
   await page.locator('.leaflet-popup-close-button').tap();

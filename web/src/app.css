@@ -82,29 +82,7 @@ body {
   place-items: center;
   filter: drop-shadow(0 0 1px #091119) drop-shadow(0 1px 1px #091119);
 }
-.incident-symbol {
-  display: block;
-  width: 12px;
-  height: 12px;
-  background: #d2dbe0;
-}
-.incident-symbol.medical {
-  width: 14px;
-  height: 14px;
-  background: #99c9e8;
-  clip-path: polygon(36% 0,64% 0,64% 36%,100% 36%,100% 64%,64% 64%,64% 100%,36% 100%,36% 64%,0 64%,0 36%,36% 36%);
-}
-.incident-symbol.fire {
-  background: #f3bb74;
-  width: 15px;
-  height: 14px;
-  clip-path: polygon(50% 0,100% 100%,0 100%);
-}
-.incident-symbol.priority {
-  background: #ff8578;
-  transform: rotate(45deg);
-}
-.incident-marker.ended .incident-symbol { opacity: 0.65; scale: 0.7; }
+.incident-marker.ended svg { opacity: 0.78; scale: 0.68; }
 .incident-marker:is(:hover, :focus-visible) { outline: 1px solid #e1ebf1; }
 
 /* Incident popup styles */

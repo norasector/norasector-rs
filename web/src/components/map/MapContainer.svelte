@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import L from 'leaflet';
   import MapControls from './MapControls.svelte';
+  import { incidentSymbols } from './incidentSymbols';
   import 'leaflet/dist/leaflet.css';
   import { getAppState } from '../../lib/state/app.svelte';
   import { getActivityState, isSpeaking, isTuned } from '../../lib/state/activity.svelte';
@@ -52,12 +53,12 @@
 
   function getAircraftIcon(ac: Aircraft): L.DivIcon {
     // The heading vector rotates around the reported position.
-    const color = ac.type === 'medevac' ? '#ff988d' : ac.type === 'helicopter' ? '#92c9ee' : '#ebd099';
+    const color = ac.type === 'medevac' ? '#ff988d' : ac.type === 'helicopter' ? '#b7e6ff' : '#ffe09c';
     return L.divIcon({
       html: `<svg class="aircraft-marker" width="32" height="32" viewBox="0 0 32 32"
         style="transform: rotate(${Number(ac.track)}deg)" aria-hidden="true">
         <path d="M16 1v10" stroke="${color}" stroke-width="1.5"/>
-        <path d="M16 7L23 24L16 20L9 24Z" fill="${color}" stroke="#101820" stroke-width="1.5"/>
+        <path d="M16 5L25 27L16 22L7 27Z" fill="${color}" stroke="#08141d" stroke-width="4" stroke-linejoin="round" paint-order="stroke"/>
       </svg>`,
       className: '',
       iconSize: [32, 32],
@@ -146,12 +147,16 @@
     const symbol = incident.serious ? 'priority'
       : /aid|medic|low acuity|overdose/i.test(incident.type) ? 'medical'
       : /fire|RED|alarm/i.test(incident.type) ? 'fire' : 'other';
+    const { d, fill } = incidentSymbols[symbol];
     return L.divIcon({
-      html: `<span aria-hidden="true" class="incident-symbol ${symbol}"></span>`,
+      html: `<svg aria-hidden="true" viewBox="-1 -1 26 26" width="28" height="28">
+        <path d="${d}" stroke="#08141d" stroke-width="4" stroke-linejoin="round"
+          fill="${fill}" paint-order="stroke" />
+      </svg>`,
       className: 'incident-marker ' + (incident.active ? 'current' : 'ended'),
       iconSize: [32, 32],
       iconAnchor: [16, 16],
-      popupAnchor: [0, -9],
+      popupAnchor: [0, -14],
     });
   }
 

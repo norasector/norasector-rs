@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { incidentSymbols } from './incidentSymbols';
   import { region } from '../../lib/api/systems';
   import { getIncidentsState } from '../../lib/state/incidents.svelte';
   import { getAircraftState } from '../../lib/state/aircraft.svelte';
@@ -53,10 +54,14 @@
     <label><input type="checkbox" bind:checked={aircraft} />Aircraft<span>{flights.aircraft.length}</span></label>
     {#if live || ended}
       <ul class="symbols" aria-label="Incident symbols">
-        <li><span class="incident-symbol medical"></span>Medical</li>
-        <li><span class="incident-symbol fire"></span>Fire / alarm</li>
-        <li><span class="incident-symbol priority"></span>Serious</li>
-        <li><span class="incident-symbol other"></span>Other</li>
+        {#each Object.values(incidentSymbols) as symbol}
+          <li>
+            <svg aria-hidden="true" viewBox="0 0 24 24">
+              <path d={symbol.d} fill={symbol.fill} stroke="none" />
+            </svg>
+            {symbol.label}
+          </li>
+        {/each}
       </ul>
     {/if}
   </div>
@@ -141,7 +146,7 @@
     color: #cfdae1;
     font-size: 12px;
   }
-  .symbols span { scale: 0.8; }
+  .symbols svg { width: 16px; height: 16px; }
   li { display: flex; gap: 6px; align-items: center; }
   .key li::before {
     content: ''; width: 10px; height: 10px; border-radius: 3px;
