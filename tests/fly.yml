@@ -1,0 +1,13 @@
+# Simulate a Fly VM. Both interfaces map to one public IPv4 candidate, but
+# only the interface receiving published ports should participate in ICE.
+services:
+  scanner:
+    environment:
+      FLY_APP_NAME: integration
+    networks:
+      default:
+        aliases: [fly-global-services]
+      auxiliary: {}
+networks:
+  auxiliary:
+    internal: true

@@ -9,9 +9,10 @@ export ADMIN_KEY=test-admin RECORDING_KEY=test-recorder POSTGRES_PASSWORD=locald
 export COMPOSE_PROFILES=
 # Exercise IPv4 clients on the same dual-stack socket used by split deployments.
 export ADVERTISE_IPV6=2001:db8::1
+overlay=
 compose() {
     docker compose --env-file /dev/null -p "norasector-integration-$run_id" \
-        -f docker-compose.yml -f compose.dev.yml "$@"
+        -f docker-compose.yml -f compose.dev.yml $overlay "$@"
 }
 cleanup() {
     compose down --volumes --remove-orphans
@@ -26,3 +27,10 @@ python3 tests/workers.py
 node web/tests/backend.mjs
 NORASECTOR_API_KEY="$RECORDING_KEY" cargo test --locked --manifest-path turbine/Cargo.toml \
     --test receiver upload_to_home -- --ignored
+
+# A second interface must not produce duplicate ICE candidates behind the
+# Fly UDP mux. The second run uses the same image and disposable services.
+overlay="-f tests/fly.yml"
+compose up -d --no-build --no-deps --force-recreate scanner
+curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
+node web/tests/backend.mjs

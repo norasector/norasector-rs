@@ -63,7 +63,10 @@ async fn rtc() -> Result<API> {
     let mut settings = SettingEngine::default();
     let port = number("UDPMUXPORT", 0u16)?;
     let v4 = optional("EXTERNALIP");
-    let v6 = optional("EXTERNALIPV6");
+    // Fly routes public UDP through a second IPv4 on the VM. A wildcard
+    // socket can reply from the primary address and lose the ICE handshake.
+    let fly = optional("FLY_APP_NAME").is_some();
+    let v6 = if fly { None } else { optional("EXTERNALIPV6") };
     if let Some(ip) = &v4 {
         ip.parse::<std::net::Ipv4Addr>()?;
     }
@@ -75,7 +78,20 @@ async fn rtc() -> Result<API> {
             UDPMuxParams::new(socket::DualStack(UdpSocket::bind(("::", port)).await?))
         } else {
             settings.set_network_types(vec![NetworkType::Udp4]);
-            UDPMuxParams::new(UdpSocket::bind(("0.0.0.0", port)).await?)
+            let host = if fly {
+                "fly-global-services"
+            } else {
+                "0.0.0.0"
+            };
+            let socket = UdpSocket::bind((host, port)).await?;
+            if fly {
+                // Both VM addresses would map to the same external candidate.
+                // Dropping the duplicate closes the shared ICE connection.
+                let bound = socket.local_addr()?.ip();
+                settings.set_ip_filter(Box::new(move |ip| ip == bound));
+            }
+            tracing::info!(addr = %socket.local_addr()?, "WebRTC UDP ready");
+            UDPMuxParams::new(socket)
         };
         settings.set_udp_network(UDPNetwork::Muxed(UDPMuxDefault::new(params)));
     }

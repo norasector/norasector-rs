@@ -31,7 +31,7 @@ flowchart LR
 
 ### Connect a remote Mac mini
 
-Stop the local Turbine process so it releases the radio. Copy your working radio configuration to `local/my-area/broadcast.yaml`. Keep the device, frequencies and systems unchanged. Replace `output_destinations` with the private address of your ingester. This example uses the WireGuard server address in the Fly setup.
+Stop the local Turbine process so it releases the radio. Copy your working radio configuration to `site/turbine/broadcast.yaml`. Keep the device, frequencies and systems unchanged. Replace `output_destinations` with the private address of your ingester. This example uses the WireGuard server address in the Fly setup.
 
 ```yaml
 output_destinations:
@@ -51,7 +51,7 @@ Launch Turbine directly from the repository root. The home setup command overrid
 
 ```sh
 make receiver
-./turbine/target/release/turbine --config local/my-area/broadcast.yaml
+./turbine/target/release/turbine --config site/turbine/broadcast.yaml
 ```
 
 Before sharing the link, open it on a phone with Wi-Fi switched off. Check that you can hear a live call, switch channels and play a recording if enabled. If the page loads but live audio never connects, check the advertised address, WebRTC UDP port and [TURN settings](#runtime-configuration).
@@ -74,17 +74,20 @@ The default host ports are HTTP 8090, receiver UDP 8642 and browser UDP 8181. Us
 
 ## A private site on top of the base
 
-Keep a separate backup or private repository of `site/`. Git ignores that directory, the generated Fly files and `local/`. A first run prefers `site/catalog/` when present. The active selection then persists until you choose a different region. `./setup --region config/example` always selects the example.
+Keep a separate backup or private repository of `site/`. The only tracked file inside that directory is [START_HERE.md](../site/START_HERE.md). Git ignores your files, the generated Fly configurations and `local/`. Run `./setup --init` to populate an empty site. Setup imports `site/project.json` when available. Without a project, a fresh install prefers `site/catalog/` over the example. An explicit selection persists until you choose another with `--project` or `--region`. `./setup --region config/example` always selects the example.
 
 ```text
 site/
+  project.json      your region, systems and map assignments
+  channels.csv      talkgroups
+  beats.geojson     optional boundaries
   catalog/          region.json, systems.json, layers and optional worker prompts
   web/              optional replacement index.html, public/ and src/ files
   fly/              one complete Fly configuration per service, e.g. api.toml
   turbine/          radio YAML files for this installation
 ```
 
-Build a site catalog with `python3 tools/region.py local/my-area/project.json site/catalog`. For a remote deployment add `CATALOG = "site/catalog"` under `[build.args]` in the Fly configuration. The backend target copies just the selected catalog into the image. For a web or home target, set `WEB_OVERLAY = "site/web"` to copy overrides onto the frontend before Vite builds it. Set `VITE_API_URL` for a separate API origin. Leave it empty for same-origin operation. Optional `VITE_CARTO_KEY` selects the CARTO basemap. `VITE_RECORDING_HOST` and `VITE_PLAYBACK_HOST` redirect unsigned clip downloads to a CORS-enabled host. All Vite settings are public to the browser.
+Build a site catalog with `python3 tools/region.py site/project.json site/catalog`. For a remote deployment add `CATALOG = "site/catalog"` under `[build.args]` in the Fly configuration. The backend target copies just the selected catalog into the image. For a web or home target, set `WEB_OVERLAY = "site/web"` to copy overrides onto the frontend before Vite builds it. Set `VITE_API_URL` for a separate API origin. Leave it empty for same-origin operation. Optional `VITE_CARTO_KEY` selects the CARTO basemap. `VITE_RECORDING_HOST` and `VITE_PLAYBACK_HOST` redirect unsigned clip downloads to a CORS-enabled host. All Vite settings are public to the browser.
 
 The Docker context allows only the code, example, site catalog and specified frontend files. Keep private keys, raw exports, receiver YAML and deployment credentials outside image inputs. The catalog and browser configuration selected for a build travel to its builder. Anyone who can access the service can read its catalog.
 
@@ -92,7 +95,7 @@ The Docker context allows only the code, example, site catalog and specified fro
 
 ### One app
 
-Start with [fly/home.toml](../fly/home.toml) in `site/fly/home.toml`. Add your `app` at the top, set the region, and select the catalog under `[build.args]`. In `[env]` set `EXTERNALIP` to the app's dedicated public IPv4. Use `EXTERNALIPV6` only with a working IPv6 path. Keep one running machine for this setup. The template exposes HTTP, UDP 50000 for WebRTC and UDP 51820 for a WireGuard receiver. It leaves raw UDP 8642 private.
+Start with [fly/home.toml](../fly/home.toml) in `site/fly/home.toml`. Add your `app` at the top, set the region, and select the catalog under `[build.args]`. In `[env]` set `EXTERNALIP` to the app's dedicated public IPv4. On Fly, the tuner detects `FLY_APP_NAME`, binds to [fly-global-services](https://docs.fly.io/networking/udp-and-tcp) and advertises only the dedicated IPv4 for public UDP. The website can also serve HTTPS over IPv6. Keep one running machine for this setup. The template exposes HTTP, UDP 50000 for WebRTC and UDP 51820 for a WireGuard receiver. It leaves raw UDP 8642 private.
 
 Create or select the app, database, Redis and persistent recording store. Set secrets through Fly. Run Flyway against that database from a host with access before starting the app. The following uses Flyway CLI with `FLYWAY_URL`, `FLYWAY_USER` and `FLYWAY_PASSWORD` set in its environment.
 
@@ -131,7 +134,7 @@ primary_region = "ord"
 
 `tools/install-site` copies the TOMLs to `fly/<service>/fly.toml`. Edit the originals in `site/fly/` because reinstalling replaces those generated files. Deploy from the repository root with `fly deploy -c fly/api/fly.toml`, the `deploy` skill or `./fly/deploy.sh api web`. The script with no arguments retains the legacy sequence of Redis, API, web, ingester, tuner and ADS-B. Use explicit service names to leave working infrastructure alone.
 
-Give the API and tuner the same catalog, and all services the same Redis. Assign UDP 50000 and the public addresses to the tuner, UDP 51820 and WireGuard to the ingester, HTTP 8090 to the API and HTTP 80 to nginx. Use a single tuner per public UDP endpoint. An independent preview needs separate Redis, PostgreSQL, application names, recording prefix and receiver destinations. Sharing the live Redis queue can send real listeners to a preview tuner.
+Give the API and tuner the same catalog, and all services the same Redis. Assign UDP 50000 and the dedicated IPv4 to the tuner, UDP 51820 and WireGuard to the ingester, HTTP 8090 to the API and HTTP 80 to nginx. Use a single tuner per public UDP endpoint. An independent preview needs separate Redis, PostgreSQL, application names, recording prefix and receiver destinations. Sharing the live Redis queue can send real listeners to a preview tuner.
 
 ## Runtime configuration
 
@@ -141,7 +144,7 @@ Give the API and tuner the same catalog, and all services the same Redis. Assign
 | Redis | `REDISHOST` as `host:port` or a Redis URL. Optional `REDISUSERNAME`, `REDISPASSWORD`, `LOCALREDISHOST` for a read replica. |
 | API | `DATABASE_URL` or `POSTGRESCONNSTRING`, `HTTPPORT`, optional `WEB_DIR`, `RECORDING_DIR`, `ADMIN_KEY`, `RECORDING_KEY` and `READ_KEY`. |
 | S3-compatible storage | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `BUCKET_NAME`, `RECORDINGPREFIX` and `RECORDINGCDNURL`. Legacy `SPACESKEY`, `SPACESSECRET`, `SPACESENDPOINT` and `RECORDINGBUCKET` are accepted. Allow browser downloads from the UI origin. |
-| WebRTC | Tuner `UDPMUXPORT`, `EXTERNALIP` and optional `EXTERNALIPV6`. `MAXCONNECTIONS` defaults to 50, `MAXTUNEDCHANNELS` to 12. `SYSTEMIDS` defaults to the catalog. On the API set both `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` for temporary TURN credentials. |
+| WebRTC | Tuner `UDPMUXPORT`, `EXTERNALIP` and optional `EXTERNALIPV6` outside Fly. `MAXCONNECTIONS` defaults to 50, `MAXTUNEDCHANNELS` to 12. `SYSTEMIDS` defaults to the catalog. On the API set both `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` for temporary TURN credentials. |
 | Receiver | Ingester `PORT` defaults to UDP 8642. Use a private network. Turbine's native YAML can also send directly to a remote ingester and recording endpoint. |
 
 Clients send keys in `X-Api-Key`. An unset write key disables its corresponding writes. Use distinct random keys. Uploads and transcription delivery use `RECORDING_KEY`. Talker review, alias changes and transcription backfill use `ADMIN_KEY`. A summary writer can use either. Reads are public by default. `READ_KEY` provides compatibility with a deployed client using `VITE_API_KEY`. Such a key is visible in a public bundle. The catalog, health, static media, ice servers and several map endpoints remain public. Put a private installation behind access controls if needed.
