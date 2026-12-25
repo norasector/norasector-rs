@@ -51,8 +51,13 @@ if sys.argv[1:] == ["history"]:
     keys = os.environ["HISTORY_KEYS"].split(",")
     route = f"/recordings/s{system}c{tg}"
     recent = f"/api/recordings/recent?system_id={system}&tgids={tg}"
-    for i in range(3):
-        meta.update(timestamp=(now + timedelta(seconds=i)).isoformat(), correlation_id=str(uuid.uuid4()))
+    # Use microseconds within the same second. A late call belongs between its
+    # neighbors, and a retry of the same upload must never create a second row.
+    ids = [str(uuid.uuid4()) for _ in range(5)]
+
+    def upload(i):
+        stamp = now.replace(microsecond=1000 + i) + timedelta(seconds=60)
+        meta.update(timestamp=stamp.isoformat(), correlation_id=ids[i])
         audio = (b"--nora\r\nContent-Type: application/json\r\n\r\n" + json.dumps(meta).encode() +
                  b"\r\n--nora\r\nContent-Type: audio/m4a\r\n\r\nfixture\r\n--nora--\r\n")
         request("/recordings", WRITER, audio, mime="multipart/form-data; boundary=nora")
@@ -60,6 +65,24 @@ if sys.argv[1:] == ["history"]:
     def calls(api_key, offset):
         return request(route + f"?limit=500&offset={offset}", api_key)[str(system)][str(tg)]
 
+    upload(1)
+    upload(3)
+    assert [r["correlation_id"] for r in calls(public,0)] == [ids[3], ids[1]]
+    upload(2)
+    upload(2)
+    upload(0)
+    request("/api/transcriptions", WRITER, dict(tx,correlation_id=ids[2],transcription="late text"))
+    head = calls(public,0)
+    assert [r["correlation_id"] for r in head] == [ids[3], ids[2]]
+    assert head[1]["transcription"] == "late text"
+    assert request(recent,public) == head
+    assert calls(public,1) == head[1:]
+    assert calls(keys[0],0)[:2] == head
+    request("/api/transcriptions", WRITER, dict(tx,correlation_id=ids[0],transcription="archived"))
+    assert calls(public,0) == head
+    assert calls(keys[0],3)[0]["transcription"] == "archived"
+    # Mix a warm channel and an empty one, in the same request.
+    assert request(route + "c99999?limit=2", public)[str(system)] == {str(tg):head,"99999":[]}
     request(route, expect=403)
     request(recent, "wrong-key", expect=403)
     assert len(calls(public, 0)) == len(request(recent, public)) == 2

@@ -41,3 +41,7 @@ export READ_KEY=test-web HISTORY_KEYS=test-history-a,test-history-b RECENT_RECOR
 compose up -d --no-build --no-deps --force-recreate scanner
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
 python3 tests/api.py history
+
+# The archive row is still in PostgreSQL, but the configured hot index is bounded.
+test "$(compose exec -T redis redis-cli ZCARD recordings:v1:42:101:order)" = 2
+test "$(compose exec -T redis redis-cli HLEN recordings:v1:42:101)" = 3

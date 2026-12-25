@@ -1,18 +1,17 @@
 use super::*;
 use axum::extract::{Multipart, Query};
-use chrono::NaiveDateTime;
+mod cache;
 use sqlx::{Row, postgres::PgRow};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-// Keep one authoritative history. The primary key supports a backwards index
-// scan for each channel. Redis only carries the live five-recording window.
+// All cache entries use the same projection as PostgreSQL history.
 const FIELDS: &str = "system_id,tgid,ts AT TIME ZONE 'UTC' AS timestamp,length_ms,file_url,
     coalesce(source_ids,'{}') AS source_ids,speakers,transcription,correlation_id";
 
 // Decode native columns directly. Avoid building, parsing and then re-encoding
 // a JSONB document for each row in a listener's history.
-#[derive(serde::Serialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(super) struct Call {
     system_id: i32,
     tgid: i32,
@@ -114,18 +113,23 @@ pub(super) async fn upload(State(s): State<App>, mut parts: Multipart) -> Result
         m.timestamp.format("%Y%m%dT%H%M%S%.6fZ")
     );
     let url = s.storage.put(&path, &audio).await?;
-    sqlx::query("INSERT INTO recordings(system_id,tgid,ts,length_ms,file_url,source_ids,speakers,correlation_id)
+    let rev = cache::version(&s, (m.system_id, m.tgid)).await;
+    let saved: Call = sqlx::query_as(&format!("INSERT INTO recordings(system_id,tgid,ts,length_ms,file_url,source_ids,speakers,correlation_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(system_id,tgid,ts) DO UPDATE SET
         length_ms=excluded.length_ms,file_url=excluded.file_url,source_ids=excluded.source_ids,
-        speakers=coalesce(excluded.speakers,recordings.speakers),correlation_id=coalesce(excluded.correlation_id,recordings.correlation_id)")
+        speakers=coalesce(excluded.speakers,recordings.speakers),correlation_id=coalesce(excluded.correlation_id,recordings.correlation_id) RETURNING {FIELDS}"))
         .bind(m.system_id).bind(m.tgid).bind(m.timestamp.naive_utc()).bind(m.length_ms).bind(url).bind(sources)
-        .bind((!speakers.is_empty()).then_some(Value::Array(speakers))).bind(id).execute(&s.db).await?;
-    broadcast(&s, m.system_id, m.tgid).await?;
+        .bind((!speakers.is_empty()).then_some(Value::Array(speakers))).bind(id).fetch_one(&s.db).await?;
+    broadcast(&s, rev, &saved).await?;
     Ok(Json(json!({"ok":true})))
 }
 
-async fn broadcast(s: &Api, sys: i32, tg: i32) -> Result<()> {
-    let items = channel(&s.db, sys, tg, 5, 0).await?;
+async fn broadcast(s: &Api, rev: Option<String>, saved: &Call) -> Result<()> {
+    let (sys, tg) = (saved.system_id, saved.tgid);
+    if cache::update(s, rev, saved).await? {
+        return Ok(());
+    }
+    let items = single(s, sys, tg, 5, 0).await?;
     s.bus
         .write
         .clone()
@@ -154,7 +158,8 @@ pub(super) async fn transcribe(State(s): State<App>, Json(m): Json<Transcript>) 
     let id = correlation(m.correlation_id.as_deref())?;
     // A transcription may beat its recording to the API. Return a retryable
     // response instead of attaching it to an unrelated call on this channel.
-    let ts: Option<NaiveDateTime> = sqlx::query_scalar(
+    let rev = cache::version(&s, (m.system_id, m.tgid)).await;
+    let saved: Option<Call> = sqlx::query_as(&format!(
         "UPDATE recordings SET transcription=$1 WHERE system_id=$2 AND tgid=$3 AND ts=(
            SELECT ts FROM recordings WHERE system_id=$2 AND tgid=$3 AND (
              correlation_id=$4 OR
@@ -162,13 +167,13 @@ pub(super) async fn transcribe(State(s): State<App>, Json(m): Json<Transcript>) 
               (ts BETWEEN $5::timestamp-interval '5 seconds' AND $5::timestamp+interval '5 seconds'
                OR ($4 IS NULL AND $5 IS NULL))))
            ORDER BY (correlation_id=$4) DESC NULLS LAST, abs(extract(epoch from ts-$5)) ASC, ts DESC LIMIT 1 FOR UPDATE)
-           RETURNING ts")
+           RETURNING {FIELDS}"))
         .bind(&m.transcription).bind(m.system_id).bind(m.tgid).bind(id).bind(m.timestamp.map(|v|v.naive_utc()))
         .fetch_optional(&s.db).await?;
-    let ts = ts.ok_or(Error(StatusCode::CONFLICT))?;
-    broadcast(&s, m.system_id, m.tgid).await?;
+    let saved = saved.ok_or(Error(StatusCode::CONFLICT))?;
+    broadcast(&s, rev, &saved).await?;
     let msg = json!({"system_id":m.system_id,"tgid":m.tgid,"correlation_id":m.correlation_id.unwrap_or_default(),
-        "timestamp":ts.and_utc(),"transcription":m.transcription,"src_ids":m.src_ids});
+        "timestamp":saved.timestamp,"transcription":m.transcription,"src_ids":m.src_ids});
     s.bus
         .write
         .clone()
@@ -240,33 +245,53 @@ pub(super) async fn list(
     let limit = q.limit(5).min(if groups.len() > 1 { 10 } else { 500 });
     let offset = q.offset.max(0);
     let limit = page_size(limit, offset, s.recent_recordings, s.keys.full_history(&h));
+    Ok(Json(page_for_channels(&s, groups, limit, offset).await?))
+}
+
+async fn single(s: &Api, sys: i32, tg: i32, limit: i32, offset: i32) -> Result<Vec<Call>> {
+    let mut pages = page_for_channels(s, BTreeSet::from([(sys, tg)]), limit, offset).await?;
+    Ok(pages
+        .entry(sys)
+        .or_default()
+        .remove(&tg)
+        .unwrap_or_default())
+}
+
+async fn page_for_channels(
+    s: &Api,
+    mut groups: BTreeSet<(i32, i32)>,
+    limit: i32,
+    offset: i32,
+) -> Result<ChannelCalls> {
     let mut out = ChannelCalls::new();
-    if groups.len() == 1 && limit > 0 {
-        for (sys, tg) in groups {
-            let calls = channel(&s.db, sys, tg, limit, offset).await?;
-            out.entry(sys).or_default().insert(tg, calls);
-        }
-        return Ok(Json(out));
-    }
     for &(sys, tg) in &groups {
         out.entry(sys).or_default().insert(tg, Vec::new());
     }
     if limit == 0 || groups.is_empty() {
-        return Ok(Json(out));
+        return Ok(out);
     }
-    let (systems, tgids): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
-    // One bounded backwards index scan per selected channel, in one round trip.
-    let rows = sqlx::query_as::<_, Call>(&format!(
-        "SELECT r.* FROM unnest($1::int[],$2::int[]) x(sys,tg)
+    let versions = cache::read(s, &mut groups, &mut out, limit, offset).await;
+    if groups.is_empty() {
+        return Ok(out);
+    }
+    let rows = if groups.len() == 1 {
+        let (sys, tg) = groups.pop_first().ok_or(BAD)?;
+        channel(&s.db, sys, tg, limit, offset).await?
+    } else {
+        let (systems, tgids): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
+        // One bounded backwards index scan per selected channel, in one round trip.
+        sqlx::query_as::<_, Call>(&format!(
+            "SELECT r.* FROM unnest($1::int[],$2::int[]) x(sys,tg)
          CROSS JOIN LATERAL (SELECT {FIELDS} FROM recordings WHERE system_id=x.sys AND tgid=x.tg
             ORDER BY ts DESC LIMIT $3 OFFSET $4) r ORDER BY x.sys,x.tg,r.timestamp DESC"
-    ))
-    .bind(systems)
-    .bind(tgids)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&s.db)
-    .await?;
+        ))
+        .bind(systems)
+        .bind(tgids)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&s.db)
+        .await?
+    };
     for row in rows {
         out.entry(row.system_id)
             .or_default()
@@ -274,7 +299,8 @@ pub(super) async fn list(
             .or_default()
             .push(row);
     }
-    Ok(Json(out))
+    cache::fill(s, versions, &out).await;
+    Ok(out)
 }
 pub(super) async fn recent(
     State(s): State<App>,
@@ -300,7 +326,7 @@ pub(super) async fn recent(
     );
     let rows = match ids.as_slice() {
         [] => Vec::new(),
-        [tg] => channel(&s.db, sys, *tg, limit, 0).await?,
+        [tg] => single(&s, sys, *tg, limit, 0).await?,
         _ => sqlx::query_as(&format!(
             "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC LIMIT $3"
         ))
