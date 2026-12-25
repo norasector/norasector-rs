@@ -121,7 +121,7 @@
 
   let zones = $state(true);
   let live = $state(true);
-  let ended = $state(false);
+  let ended = $state(true);
   let aircraft = $state(true);
   let zoom = $state(region.zoom);
   const carto = import.meta.env.VITE_CARTO_KEY;

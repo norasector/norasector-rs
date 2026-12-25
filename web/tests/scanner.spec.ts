@@ -1034,7 +1034,8 @@ test('map layers, tune links and incident details work while listening', async (
     { ...incident, incident_id: '1', active: true },
     { ...incident, incident_id: '2', active: false, longitude: -122.32 },
   ] });
-  const markers = page.locator('.incident-marker');
+  await expect(page.locator('.incident-marker')).toHaveCount(2);
+  const markers = page.locator('.incident-marker.current');
   await expect(markers).toHaveCount(1);
   await expect(markers.locator('svg')).toHaveCSS('width', '28px');
   await expect(markers.locator('path')).toHaveAttribute('paint-order', 'stroke');
@@ -1042,8 +1043,12 @@ test('map layers, tune links and incident details work while listening', async (
   await expect(page.locator('.incident-popup')).toContainText('First St');
   await page.locator('.leaflet-popup-close-button').tap();
   await page.getByLabel('Map layers').tap();
+  await expect(page.getByLabel('Ended incidents')).toBeChecked();
+  await page.getByLabel('Ended incidents').uncheck();
+  await expect(page.locator('.incident-marker')).toHaveCount(1);
+  await expect(markers).toHaveCount(1);
   await page.getByLabel('Ended incidents').check();
-  await expect(markers).toHaveCount(2);
+  await expect(page.locator('.incident-marker')).toHaveCount(2);
   await page.getByLabel('Radio zones').uncheck();
   await expect(zone).toHaveCount(0);
   await page.getByLabel('Radio zones').check();
