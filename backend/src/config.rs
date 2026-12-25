@@ -108,7 +108,7 @@ fn digital() -> String {
 pub struct Catalog {
     pub region: Region,
     pub systems: Vec<System>,
-    pub layers: BTreeMap<(u32, String), Value>,
+    pub layers: BTreeMap<(u32, String), axum::body::Bytes>,
     blocked: HashSet<(u32, u32)>,
 }
 
@@ -243,7 +243,8 @@ impl Catalog {
                         }
                     }
                 }
-                layers.insert((sys, name.clone()), layer);
+                // The catalog is immutable until restart. Keep each validated layer in wire form.
+                layers.insert((sys, name.clone()), serde_json::to_vec(&layer)?.into());
             }
         }
         Ok(Self {

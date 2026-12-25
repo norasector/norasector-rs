@@ -50,6 +50,7 @@ struct Api {
     catalog: Arc<Catalog>,
     storage: storage::Storage,
     keys: Keys,
+    recent_recordings: i32,
     http: reqwest::Client,
 }
 
@@ -57,6 +58,7 @@ struct Api {
 struct Keys {
     admin: Option<String>,
     read: Option<String>,
+    history: Vec<String>,
     recording: Option<String>,
 }
 impl Keys {
@@ -67,6 +69,16 @@ impl Keys {
                     .get("x-api-key")
                     .is_some_and(|h| h.as_bytes() == k.as_bytes())
         })
+    }
+    fn history_key(&self, h: &HeaderMap) -> bool {
+        h.get("x-api-key").is_some_and(|value| {
+            self.history
+                .iter()
+                .any(|key| value.as_bytes() == key.as_bytes())
+        })
+    }
+    fn full_history(&self, h: &HeaderMap) -> bool {
+        (self.read.is_none() && self.history.is_empty()) || self.history_key(h) || self.admin(h)
     }
     fn admin(&self, h: &HeaderMap) -> bool {
         Self::matches(h, &self.admin)
@@ -83,15 +95,23 @@ async fn authenticate(State(app): State<App>, req: Request, next: Next) -> Respo
         ("POST", "/summary") => app.keys.admin(h) || Keys::matches(h, &app.keys.recording),
         ("POST", "/sdp") | ("GET", "/api/talkers/aliases") => app.keys.may_read(h),
         ("GET", "/api/recordings/recent") => {
-            app.keys.may_read(h) || Keys::matches(h, &app.keys.recording)
+            app.keys.may_read(h) || app.keys.history_key(h) || Keys::matches(h, &app.keys.recording)
         }
-        ("GET", path) if path.starts_with("/recordings/") => app.keys.may_read(h),
+        ("GET", path) if path.starts_with("/recordings/") => {
+            app.keys.may_read(h) || app.keys.history_key(h)
+        }
         _ => app.keys.admin(h),
     };
     if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
-    next.run(req).await
+    let mut response = next.run(req).await;
+    // The same URL can return different records for each access level.
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
@@ -108,11 +128,19 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
     let keys = Keys {
         admin: optional("ADMIN_KEY"),
         read: optional("READ_KEY"),
+        history: optional("HISTORY_KEYS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .collect(),
         recording: optional("RECORDING_KEY"),
     };
     let configured: Vec<_> = [&keys.admin, &keys.read, &keys.recording]
         .into_iter()
         .flatten()
+        .chain(&keys.history)
         .collect();
     anyhow::ensure!(
         configured
@@ -122,6 +150,8 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
             == configured.len(),
         "API keys must be distinct"
     );
+    let recent_recordings = number("RECENT_RECORDINGS", 1000)?;
+    anyhow::ensure!(recent_recordings > 0, "RECENT_RECORDINGS must be positive");
     let storage = storage::Storage::new()?;
     let state = Arc::new(Api {
         db,
@@ -129,6 +159,7 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
         catalog,
         storage,
         keys,
+        recent_recordings,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?,
@@ -199,7 +230,7 @@ async fn region(State(s): State<App>) -> Json<Value> {
         json!({"region":s.catalog.region,"systems":s.catalog.systems.iter().map(|sys|sys.id).collect::<Vec<_>>()}),
     )
 }
-async fn systems(State(s): State<App>, Path(ids): Path<String>) -> Result {
+async fn systems(State(s): State<App>, Path(ids): Path<String>) -> Result<Response> {
     let mut systems = Vec::new();
     for id in ids.split(',') {
         let id = id.parse::<u32>().map_err(|_| BAD)?;
@@ -213,7 +244,7 @@ async fn systems(State(s): State<App>, Path(ids): Path<String>) -> Result {
             systems.push(sys);
         }
     }
-    Ok(Json(json!(systems)))
+    Ok(Json(systems).into_response())
 }
 async fn layers(State(s): State<App>, Path(id): Path<u32>) -> Result {
     if !s.catalog.systems.iter().any(|sys| sys.id == id) {
@@ -228,8 +259,13 @@ async fn layers(State(s): State<App>, Path(id): Path<u32>) -> Result {
             .unwrap_or_default()
     )))
 }
-async fn layer(State(s): State<App>, Path(key): Path<(u32, String)>) -> Result {
-    Ok(Json(s.catalog.layers.get(&key).ok_or(MISSING)?.clone()))
+async fn layer(State(s): State<App>, Path(key): Path<(u32, String)>) -> Result<Response> {
+    let bytes = s.catalog.layers.get(&key).ok_or(MISSING)?.clone();
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
 }
 async fn cached(s: &Api, key: &str) -> Result {
     let payload: Option<String> = s.bus.read.clone().get(key).await?;

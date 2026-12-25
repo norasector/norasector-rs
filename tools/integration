@@ -6,6 +6,7 @@ run_id=$(python3 -c 'import secrets; print(secrets.token_hex(6))')
 export IMAGE_TAG="integration" HTTP_PORT=18090 AUDIO_PORT=18642 ICE_PORT=18181
 export REGION_DIR=./config/example BIND_IP=127.0.0.1 ADVERTISE_IP=127.0.0.1
 export ADMIN_KEY=test-admin RECORDING_KEY=test-recorder POSTGRES_PASSWORD=localdev
+unset READ_KEY HISTORY_KEYS RECENT_RECORDINGS
 export COMPOSE_PROFILES=
 # Exercise IPv4 clients on the same dual-stack socket used by split deployments.
 export ADVERTISE_IPV6=2001:db8::1
@@ -34,3 +35,9 @@ overlay="-f tests/fly.yml"
 compose up -d --no-build --no-deps --force-recreate scanner
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
 node web/tests/backend.mjs
+
+# Check the same data after switching from open home access to tiered reads.
+export READ_KEY=test-web HISTORY_KEYS=test-history-a,test-history-b RECENT_RECORDINGS=2
+compose up -d --no-build --no-deps --force-recreate scanner
+curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
+python3 tests/api.py history

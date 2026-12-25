@@ -1,6 +1,7 @@
 """Contract checks against an isolated Compose stack. Writes disposable test rows."""
 import json
 import os
+import sys
 import uuid
 from datetime import datetime, timezone, timedelta
 from urllib.error import HTTPError
@@ -45,6 +46,38 @@ key = str(uuid.uuid4())
 meta = dict(system_id=system, tgid=tg, timestamp=now.isoformat(), length_ms=1200,
             correlation_id=key, source_ids=[-1,src], speakers=[dict(src=src,pos=0),dict(src=0,pos=0)])
 tx = dict(system_id=system,tgid=tg,correlation_id=key,transcription="test transcript",src_ids=str(src))
+if sys.argv[1:] == ["history"]:
+    public = os.environ["READ_KEY"]
+    keys = os.environ["HISTORY_KEYS"].split(",")
+    route = f"/recordings/s{system}c{tg}"
+    recent = f"/api/recordings/recent?system_id={system}&tgids={tg}"
+    for i in range(3):
+        meta.update(timestamp=(now + timedelta(seconds=i)).isoformat(), correlation_id=str(uuid.uuid4()))
+        audio = (b"--nora\r\nContent-Type: application/json\r\n\r\n" + json.dumps(meta).encode() +
+                 b"\r\n--nora\r\nContent-Type: audio/m4a\r\n\r\nfixture\r\n--nora--\r\n")
+        request("/recordings", WRITER, audio, mime="multipart/form-data; boundary=nora")
+
+    def calls(api_key, offset):
+        return request(route + f"?limit=500&offset={offset}", api_key)[str(system)][str(tg)]
+
+    request(route, expect=403)
+    request(recent, "wrong-key", expect=403)
+    assert len(calls(public, 0)) == len(request(recent, public)) == 2
+    assert len(calls(public, 1)) == 1
+    assert calls(public, 2) == []
+    assert calls(ADMIN, 2)
+    for history in keys:
+        assert calls(history, 2)
+        assert len(request(recent, history)) >= 3
+        assert str(encrypted) not in request(route + f"c{encrypted}", history)[str(system)]
+        request("/api/transcribe/recordings", history, expect=403)
+        request("/recordings", history, {}, 403)
+        request("/api/transcriptions", history, {}, 403)
+        request("/api/talkers/proposals", history, expect=403)
+        request("/sdp", history, {}, 403)
+    print("Recording access levels passed")
+    sys.exit(0)
+
 request("/api/transcriptions", WRITER, tx, 409)
 # Turbine sends MIME types without Content-Disposition field names.
 data = (b"--nora\r\nContent-Type: application/json\r\n\r\n" + json.dumps(meta).encode() +

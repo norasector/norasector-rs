@@ -1,13 +1,54 @@
 use super::*;
 use axum::extract::{Multipart, Query};
 use chrono::NaiveDateTime;
-use std::collections::BTreeSet;
+use sqlx::{Row, postgres::PgRow};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 // Keep one authoritative history. The primary key supports a backwards index
 // scan for each channel. Redis only carries the live five-recording window.
 const FIELDS: &str = "system_id,tgid,ts AT TIME ZONE 'UTC' AS timestamp,length_ms,file_url,
     coalesce(source_ids,'{}') AS source_ids,speakers,transcription,correlation_id";
+
+// Decode native columns directly. Avoid building, parsing and then re-encoding
+// a JSONB document for each row in a listener's history.
+#[derive(serde::Serialize)]
+pub(super) struct Call {
+    system_id: i32,
+    tgid: i32,
+    timestamp: DateTime<Utc>,
+    length_ms: i32,
+    file_url: String,
+    source_ids: Vec<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speakers: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcription: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correlation_id: Option<Uuid>,
+}
+
+impl sqlx::FromRow<'_, PgRow> for Call {
+    fn from_row(row: &PgRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            system_id: row.try_get("system_id")?,
+            tgid: row.try_get("tgid")?,
+            timestamp: row.try_get("timestamp")?,
+            length_ms: row.try_get("length_ms")?,
+            file_url: row.try_get("file_url")?,
+            source_ids: row.try_get("source_ids")?,
+            speakers: row.try_get("speakers")?,
+            transcription: row.try_get("transcription")?,
+            correlation_id: row.try_get("correlation_id")?,
+        })
+    }
+}
+
+async fn channel(db: &PgPool, sys: i32, tg: i32, limit: i32, offset: i32) -> Result<Vec<Call>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2 ORDER BY ts DESC LIMIT $3 OFFSET $4"
+    )).bind(sys).bind(tg).bind(limit).bind(offset).fetch_all(db).await?)
+}
 
 #[derive(Deserialize)]
 struct Upload {
@@ -84,11 +125,7 @@ pub(super) async fn upload(State(s): State<App>, mut parts: Multipart) -> Result
 }
 
 async fn broadcast(s: &Api, sys: i32, tg: i32) -> Result<()> {
-    let items = sqlx::query_scalar::<_, Value>(&format!(
-            "SELECT jsonb_strip_nulls(to_jsonb(r)) FROM
-             (SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2 ORDER BY ts DESC LIMIT 5) r"
-        ))
-        .bind(sys).bind(tg).fetch_all(&s.db).await?;
+    let items = channel(&s.db, sys, tg, 5, 0).await?;
     s.bus
         .write
         .clone()
@@ -180,47 +217,100 @@ impl History {
         }
     }
 }
+type ChannelCalls = BTreeMap<i32, BTreeMap<i32, Vec<Call>>>;
+
+// Limit the whole page, including a page that straddles the end of the window.
+fn page_size(requested: i32, offset: i32, window: i32, full: bool) -> i32 {
+    if full {
+        requested
+    } else {
+        requested.min((window - offset).max(0))
+    }
+}
+
 pub(super) async fn list(
     State(s): State<App>,
     Path(path): Path<String>,
     Query(q): Query<History>,
     h: HeaderMap,
-) -> Result {
+) -> Result<Json<ChannelCalls>> {
     let admin = s.keys.admin(&h);
     let mut groups = channels(&path).ok_or(BAD)?;
     groups.retain(|&(sys, tg)| admin || s.catalog.allowed(sys as u32, tg as u32));
     let limit = q.limit(5).min(if groups.len() > 1 { 10 } else { 500 });
+    let offset = q.offset.max(0);
+    let limit = page_size(limit, offset, s.recent_recordings, s.keys.full_history(&h));
+    let mut out = ChannelCalls::new();
+    if groups.len() == 1 && limit > 0 {
+        for (sys, tg) in groups {
+            let calls = channel(&s.db, sys, tg, limit, offset).await?;
+            out.entry(sys).or_default().insert(tg, calls);
+        }
+        return Ok(Json(out));
+    }
+    for &(sys, tg) in &groups {
+        out.entry(sys).or_default().insert(tg, Vec::new());
+    }
+    if limit == 0 || groups.is_empty() {
+        return Ok(Json(out));
+    }
     let (systems, tgids): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
-    let rows=sqlx::query_as::<_,(i32,i32,Value)>(&format!(
-        "SELECT x.sys,x.tg,coalesce(jsonb_agg(jsonb_strip_nulls(to_jsonb(r)) ORDER BY r.timestamp DESC)
-          FILTER (WHERE r.tgid IS NOT NULL),'[]')
-         FROM unnest($1::int[],$2::int[]) x(sys,tg)
-         LEFT JOIN LATERAL (SELECT {FIELDS} FROM recordings WHERE system_id=x.sys AND tgid=x.tg
-            ORDER BY ts DESC LIMIT $3 OFFSET $4) r ON true GROUP BY x.sys,x.tg"))
-        .bind(systems).bind(tgids).bind(limit).bind(q.offset.max(0)).fetch_all(&s.db).await?;
-    let mut out = json!({});
-    for (sys, tg, items) in rows {
-        out[sys.to_string()][tg.to_string()] = items;
+    // One bounded backwards index scan per selected channel, in one round trip.
+    let rows = sqlx::query_as::<_, Call>(&format!(
+        "SELECT r.* FROM unnest($1::int[],$2::int[]) x(sys,tg)
+         CROSS JOIN LATERAL (SELECT {FIELDS} FROM recordings WHERE system_id=x.sys AND tgid=x.tg
+            ORDER BY ts DESC LIMIT $3 OFFSET $4) r ORDER BY x.sys,x.tg,r.timestamp DESC"
+    ))
+    .bind(systems)
+    .bind(tgids)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&s.db)
+    .await?;
+    for row in rows {
+        out.entry(row.system_id)
+            .or_default()
+            .entry(row.tgid)
+            .or_default()
+            .push(row);
     }
     Ok(Json(out))
 }
-pub(super) async fn recent(State(s): State<App>, Query(q): Query<History>, h: HeaderMap) -> Result {
+pub(super) async fn recent(
+    State(s): State<App>,
+    Query(q): Query<History>,
+    h: HeaderMap,
+) -> Result<Json<Vec<Call>>> {
     if q.tgids.is_empty() {
         return Err(BAD);
     }
     let sys = q.system_id.unwrap_or(s.catalog.primary() as i32);
+    let admin = s.keys.admin(&h);
     let ids: Vec<i32> = q
         .tgids
         .split(',')
         .filter_map(|id| id.trim().parse().ok())
-        .filter(|&tg| s.keys.admin(&h) || s.catalog.allowed(sys as u32, tg as u32))
+        .filter(|&tg| admin || s.catalog.allowed(sys as u32, tg as u32))
         .collect();
-    let rows = sqlx::query_scalar::<_, Value>(&format!(
-        "SELECT jsonb_strip_nulls(to_jsonb(r)) FROM
-         (SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC LIMIT $3) r"
-    ))
-        .bind(sys).bind(ids).bind(q.limit(100)).fetch_all(&s.db).await?;
-    Ok(Json(Value::Array(rows)))
+    let limit = page_size(
+        q.limit(100),
+        0,
+        s.recent_recordings,
+        s.keys.full_history(&h),
+    );
+    let rows = match ids.as_slice() {
+        [] => Vec::new(),
+        [tg] => channel(&s.db, sys, *tg, limit, 0).await?,
+        _ => sqlx::query_as(&format!(
+            "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC LIMIT $3"
+        ))
+        .bind(sys)
+        .bind(ids)
+        .bind(limit)
+        .fetch_all(&s.db)
+        .await?,
+    };
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize, Default)]
@@ -288,6 +378,12 @@ pub(super) async fn last_seen(State(s): State<App>) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_limits_a_whole_page() {
+        assert_eq!(page_size(500, 900, 1000, false), 100);
+        assert_eq!(page_size(500, i32::MAX, 1000, false), 0);
+        assert_eq!(page_size(500, 1000, 1000, true), 500);
+    }
     #[test]
     fn multi_system_links() {
         assert_eq!(channels("S939c205c205c207s2508c59208").unwrap().len(), 3);

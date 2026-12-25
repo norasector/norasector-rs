@@ -4,6 +4,8 @@ x-image: &image
   build:
     context: .
     dockerfile: Dockerfile
+    args:
+      VITE_API_KEY: ${READ_KEY:-}
   volumes:
     - ${REGION_DIR:-./config/example}:/app/region:ro
   restart: unless-stopped
@@ -54,6 +56,9 @@ services:
       CONFIG_DIR: region
       REDISHOST: redis:6379
       DATABASE_URL: postgres://norasector:${POSTGRES_PASSWORD:-localdev}@postgres/norasector?sslmode=disable
+      READ_KEY: ${READ_KEY:-}
+      HISTORY_KEYS: ${HISTORY_KEYS:-}
+      RECENT_RECORDINGS: ${RECENT_RECORDINGS:-1000}
       ADMIN_KEY: ${ADMIN_KEY:-}
       RECORDING_KEY: ${RECORDING_KEY:-}
       EXTERNALIP: ${ADVERTISE_IP:-127.0.0.1}
