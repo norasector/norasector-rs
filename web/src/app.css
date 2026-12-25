@@ -82,7 +82,8 @@ body {
   place-items: center;
   filter: drop-shadow(0 0 1px #091119) drop-shadow(0 1px 1px #091119);
 }
-.incident-marker.ended svg { opacity: 0.78; scale: 0.68; }
+.incident-marker.ended svg { opacity: 0.8; scale: 0.68; }
+.incident-marker.ended path { fill: #a5afb8; }
 .incident-marker:is(:hover, :focus-visible) { outline: 1px solid #e1ebf1; }
 
 /* Incident popup styles */
