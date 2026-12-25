@@ -1,151 +1,215 @@
-//! A channel is an ordered index of recording timestamps and a hash of JSON rows.
-//! Only contiguous newest-first pages are cached. PostgreSQL owns the archive.
-use super::{Api, Call, ChannelCalls};
+//! Only ingestion and the background loader have a PostgreSQL connection.
+//! Reader functions take a Redis bus so a miss cannot trigger a database query.
+use super::{Api, App, Bus, Call, ChannelCalls, Error, Result, StatusCode, channel};
 use redis::AsyncCommands;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeSet, time::Duration};
 
 type Channel = (i32, i32);
-type Versions = BTreeMap<Channel, String>;
+const UNAVAILABLE: Error = Error(StatusCode::SERVICE_UNAVAILABLE);
+const READY: &str = "recordings:v2:ready";
 
 fn key((sys, tg): Channel) -> String {
-    format!("recordings:v1:{sys}:{tg}")
+    format!("recordings:v2:{sys}:{tg}")
 }
 
-// A revision protects a slow SQL read from replacing newer calls or transcripts.
-// Use the primary even when pub/sub reads come from a separate upstream feed.
+const PAGE: &str = r#"
+local ids = redis.call('ZREVRANGE', KEYS[1] .. ':order', ARGV[1], ARGV[2])
+if #ids == 0 then return {} end
+return redis.call('HMGET', KEYS[1], unpack(ids))
+"#;
+
+fn unavailable(e: redis::RedisError) -> Error {
+    tracing::warn!(%e,"Recording cache unavailable");
+    UNAVAILABLE
+}
+
+fn decode(row: Option<Vec<u8>>, id: Channel) -> Result<Call> {
+    row.and_then(|buf| serde_json::from_slice::<Call>(&buf).ok())
+        .filter(|call| (call.system_id, call.tgid) == id)
+        .ok_or(UNAVAILABLE)
+}
+
+pub(super) async fn pages(
+    bus: &Bus,
+    groups: BTreeSet<Channel>,
+    limit: i32,
+    offset: i32,
+) -> Result<ChannelCalls> {
+    let mut out = ChannelCalls::new();
+    let mut pipe = redis::pipe();
+    for &id in &groups {
+        out.entry(id.0).or_default().insert(id.1, vec![]);
+        if limit > 0 {
+            pipe.cmd("EVAL")
+                .arg(PAGE)
+                .arg(1)
+                .arg(key(id))
+                .arg(offset)
+                .arg(offset + limit - 1);
+        }
+    }
+    if !pipe.is_empty() {
+        let pages: Vec<Vec<Option<Vec<u8>>>> = pipe
+            .query_async(&mut bus.write.clone())
+            .await
+            .map_err(unavailable)?;
+        for (id, rows) in groups.into_iter().zip(pages) {
+            let calls = rows
+                .into_iter()
+                .map(|row| decode(row, id))
+                .collect::<Result<Vec<_>>>()?;
+            out.entry(id.0).or_default().insert(id.1, calls);
+        }
+    }
+    Ok(out)
+}
+
+// Merge only IDs first. Fetch at most 'limit' JSON payloads across all channels.
+pub(super) async fn recent(bus: &Bus, sys: i32, ids: &[i32], limit: i32) -> Result<Vec<Call>> {
+    if let [tg] = ids {
+        let pages = pages(bus, BTreeSet::from([(sys, *tg)]), limit, 0).await?;
+        return Ok(pages
+            .into_values()
+            .next()
+            .and_then(|v| v.into_values().next())
+            .unwrap_or_default());
+    }
+    let mut pipe = redis::pipe();
+    for &tg in ids {
+        pipe.cmd("ZREVRANGE")
+            .arg(format!("{}:order", key((sys, tg))))
+            .arg(0)
+            .arg(limit - 1);
+    }
+    let mut conn = bus.write.clone();
+    let lists: Vec<Vec<i64>> = pipe.query_async(&mut conn).await.map_err(unavailable)?;
+    let mut newest = Vec::new();
+    for (&tg, times) in ids.iter().zip(lists) {
+        newest.extend(times.into_iter().map(|ts| (std::cmp::Reverse(ts), tg)));
+    }
+    newest.sort_unstable();
+    newest.truncate(limit as usize);
+    if newest.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut pipe = redis::pipe();
+    for &(std::cmp::Reverse(ts), tg) in &newest {
+        pipe.hget(key((sys, tg)), ts);
+    }
+    let values: Vec<Option<Vec<u8>>> = pipe.query_async(&mut conn).await.map_err(unavailable)?;
+    newest
+        .into_iter()
+        .zip(values)
+        .filter(|(_, row)| row.is_some())
+        .map(|((_, tg), row)| decode(row, (sys, tg)))
+        .collect()
+}
+
 pub(super) async fn version(s: &Api, id: Channel) -> Option<String> {
-    match s
-        .bus
+    s.bus
         .write
         .clone()
         .hget::<_, _, Option<String>>(key(id), "rev")
         .await
-    {
-        Ok(rev) => Some(rev.unwrap_or_default()),
-        Err(e) => {
-            tracing::warn!(%e, "Recording index unavailable");
-            None
-        }
-    }
+        .map(Option::unwrap_or_default)
+        .map_err(unavailable)
+        .ok()
 }
 
-const READ: &str = r#"
-local rows, ids = KEYS[1], KEYS[1] .. ':order'
-local rev = redis.call('HGET', rows, 'rev') or ''
-local start, count = tonumber(ARGV[1]), tonumber(ARGV[2])
-local page = redis.call('ZREVRANGE', ids, start, start + count - 1)
-if #page < count then return {rev, {}} end
-return {rev, redis.call('HMGET', rows, unpack(page))}
-"#;
-
-// Return only complete pages. A cold/expired cache or Redis error takes the
-// same indexed query path as history. Pipeline all selected channels together.
-pub(super) async fn read(
+async fn store(
     s: &Api,
-    groups: &mut BTreeSet<Channel>,
-    out: &mut ChannelCalls,
-    limit: i32,
-    offset: i32,
-) -> Versions {
-    let mut missing = Versions::new();
-    if offset > s.recent_recordings - limit {
-        return missing;
-    }
-    let mut pipe = redis::pipe();
-    for &id in groups.iter() {
-        pipe.cmd("EVAL")
-            .arg(READ)
-            .arg(1)
-            .arg(key(id))
-            .arg(offset)
-            .arg(limit);
-    }
-    type Page = (String, Vec<Option<Vec<u8>>>);
-    let pages: Vec<Page> = match pipe.query_async(&mut s.bus.write.clone()).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(%e,"Reading calls from PostgreSQL");
-            return missing;
-        }
-    };
-    for (&(sys, tg), (rev, rows)) in groups.iter().zip(pages) {
-        let calls: Option<Vec<Call>> = rows
-            .iter()
-            .map(|row| {
-                serde_json::from_slice::<Call>(row.as_ref()?)
-                    .ok()
-                    .filter(|call| (call.system_id, call.tgid) == (sys, tg))
-            })
-            .collect();
-        if let Some(calls) = calls.filter(|v| v.len() == limit as usize) {
-            out.entry(sys).or_default().insert(tg, calls);
-        } else if offset == 0 {
-            missing.insert((sys, tg), rev);
-        }
-    }
-    groups.retain(|(sys, tg)| out[sys][tg].is_empty());
-    missing
-}
-
-// The timestamp is the third component of the SQL primary key. Keep its exact
-// decimal representation as the member so changing a payload never duplicates it.
-const STORE: &str = include_str!("store_calls.lua");
-
-fn store(
     id: Channel,
     revision: &str,
     mode: &str,
-    cap: i32,
     calls: &[Call],
-) -> serde_json::Result<redis::Cmd> {
+    publish: bool,
+) -> anyhow::Result<bool> {
     let mut cmd = redis::cmd("EVAL");
-    cmd.arg(STORE)
+    let topic = if publish {
+        format!("recordings:updated:{}:{}", id.0, id.1)
+    } else {
+        String::new()
+    };
+    cmd.arg(include_str!("store_calls.lua"))
         .arg(1)
         .arg(key(id))
         .arg(mode)
         .arg(revision)
         .arg(uuid::Uuid::new_v4().to_string())
-        .arg(cap);
+        .arg(s.recent_recordings)
+        .arg(topic);
     for call in calls {
         cmd.arg(call.timestamp.timestamp_micros())
             .arg(serde_json::to_vec(call)?);
     }
-    Ok(cmd)
-}
-
-pub(super) async fn fill(s: &Api, versions: Versions, pages: &ChannelCalls) {
-    let mut pipe = redis::pipe();
-    for (id @ (sys, tg), rev) in versions {
-        let calls = &pages[&sys][&tg];
-        if calls.is_empty() {
-            continue;
-        }
-        match store(id, &rev, "fill", s.recent_recordings, calls) {
-            Ok(command) => {
-                pipe.add_command(command).ignore();
-            }
-            Err(e) => tracing::warn!(%e, "Can't serialize cached calls"),
-        }
-    }
-    if !pipe.is_empty()
-        && let Err(e) = pipe.query_async::<()>(&mut s.bus.write.clone()).await
-    {
-        tracing::warn!(%e,"Recording cache fill failed");
-    }
-}
-
-/// Returns true when Redis also published the complete live window.
-pub(super) async fn update(s: &Api, revision: Option<String>, call: &Call) -> anyhow::Result<bool> {
-    let mut cmd = store(
-        (call.system_id, call.tgid),
-        revision.as_deref().unwrap_or("invalidate"),
-        "update",
-        s.recent_recordings,
-        std::slice::from_ref(call),
-    )?;
-    cmd.arg(format!(
-        "recordings:updated:{}:{}",
-        call.system_id, call.tgid
-    ));
     Ok(cmd.query_async(&mut s.bus.write.clone()).await?)
+}
+
+async fn refresh(s: &Api, id: Channel, publish: bool) -> anyhow::Result<()> {
+    for _ in 0..5 {
+        let rev = version(s, id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("cache unavailable"))?;
+        let rows = channel(&s.db, id.0, id.1, s.recent_recordings, 0).await?;
+        if store(s, id, &rev, "replace", &rows, publish).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("concurrent writes while loading channel {id:?}")
+}
+
+pub(super) async fn update(s: &Api, rev: Option<String>, call: &Call) -> anyhow::Result<()> {
+    let id = (call.system_id, call.tgid);
+    if let Some(rev) = rev
+        && store(s, id, &rev, "update", std::slice::from_ref(call), true).await?
+    {
+        return Ok(());
+    }
+    refresh(s, id, true).await
+}
+
+// Jump between channels with the primary key. A DISTINCT over the entire
+// archive would read millions of historical entries on each restart.
+async fn preload(s: &Api) -> anyhow::Result<()> {
+    let mut last = (0, 0);
+    let mut count = 0;
+    while let Some(id) = sqlx::query_as::<_, Channel>(
+        "SELECT system_id,tgid FROM recordings WHERE (system_id,tgid)>($1,$2)
+         ORDER BY system_id,tgid LIMIT 1",
+    )
+    .bind(last.0)
+    .bind(last.1)
+    .fetch_optional(&s.db)
+    .await?
+    {
+        last = id;
+        if s.catalog.allowed(id.0 as u32, id.1 as u32) {
+            refresh(s, id, false).await?;
+            count += 1;
+        }
+    }
+    s.bus
+        .write
+        .clone()
+        .set::<_, _, ()>(READY, s.recent_recordings)
+        .await?;
+    tracing::info!(channels = count, "Recording cache loaded");
+    Ok(())
+}
+
+pub(super) async fn maintain(s: App) {
+    let mut loaded = false;
+    loop {
+        let ready = s.bus.write.clone().get::<_, Option<i32>>(READY).await;
+        if !loaded || !matches!(ready,Ok(Some(n)) if n==s.recent_recordings) {
+            match preload(&s).await {
+                Ok(()) => loaded = true,
+                Err(e) => {
+                    loaded = false;
+                    tracing::warn!(%e,"Recording cache preload will retry");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
 }

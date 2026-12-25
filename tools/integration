@@ -6,7 +6,7 @@ run_id=$(python3 -c 'import secrets; print(secrets.token_hex(6))')
 export IMAGE_TAG="integration" HTTP_PORT=18090 AUDIO_PORT=18642 ICE_PORT=18181
 export REGION_DIR=./config/example BIND_IP=127.0.0.1 ADVERTISE_IP=127.0.0.1
 export ADMIN_KEY=test-admin RECORDING_KEY=test-recorder POSTGRES_PASSWORD=localdev
-unset READ_KEY HISTORY_KEYS RECENT_RECORDINGS
+unset READ_KEY CACHE_KEYS HISTORY_KEYS RECENT_RECORDINGS
 export COMPOSE_PROFILES=
 # Exercise IPv4 clients on the same dual-stack socket used by split deployments.
 export ADVERTISE_IPV6=2001:db8::1
@@ -37,11 +37,22 @@ curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/h
 node web/tests/backend.mjs
 
 # Check the same data after switching from open home access to tiered reads.
-export READ_KEY=test-web HISTORY_KEYS=test-history-a,test-history-b RECENT_RECORDINGS=2
+export READ_KEY=test-web CACHE_KEYS=test-cache-a,test-cache-b HISTORY_KEYS=test-history-a,test-history-b RECENT_RECORDINGS=2
 compose up -d --no-build --no-deps --force-recreate scanner
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
 python3 tests/api.py history
 
 # The archive row is still in PostgreSQL, but the configured hot index is bounded.
-test "$(compose exec -T redis redis-cli ZCARD recordings:v1:42:101:order)" = 2
-test "$(compose exec -T redis redis-cli HLEN recordings:v1:42:101)" = 3
+test "$(compose exec -T redis redis-cli ZCARD recordings:v2:42:101:order)" = 2
+test "$(compose exec -T redis redis-cli HLEN recordings:v2:42:101)" = 3
+
+# Deleting only the disposable cache must not reveal SQL rows to a shared key.
+compose exec -T redis redis-cli DEL recordings:v2:42:101:order recordings:v2:42:101
+python3 tests/api.py cold
+test "$(compose exec -T redis redis-cli EXISTS recordings:v2:42:101:order)" = 0
+# Rebuild from PostgreSQL on API boot, never from a reader request.
+compose up -d --no-build --no-deps --force-recreate scanner
+curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
+test "$(compose exec -T redis redis-cli ZCARD recordings:v2:42:101:order)" = 2
+compose stop postgres
+python3 tests/api.py offline

@@ -142,7 +142,7 @@ Give the API and tuner the same catalog, and all services the same Redis. Assign
 | --- | --- |
 | Rust modes | `APP_MODE` selects `home`, `api`, `tuner`, `ingester`, `stats`, `adsb`, `scraper`, `summarizer`, `analyzer` or `check`. An explicit command argument takes precedence. `CONFIG_DIR` locates the catalog. |
 | Redis | `REDISHOST` as `host:port` or a Redis URL. Optional `REDISUSERNAME`, `REDISPASSWORD`, `LOCALREDISHOST` for a read replica. |
-| API | `DATABASE_URL` or `POSTGRESCONNSTRING`, `HTTPPORT`, optional `WEB_DIR`, `RECORDING_DIR`, `ADMIN_KEY`, `RECORDING_KEY`, `READ_KEY`, `HISTORY_KEYS` and `RECENT_RECORDINGS`. |
+| API | `DATABASE_URL` or `POSTGRESCONNSTRING`, `HTTPPORT`, optional `WEB_DIR`, `RECORDING_DIR`, `ADMIN_KEY`, `RECORDING_KEY`, `READ_KEY`, `CACHE_KEYS`, `HISTORY_KEYS` and `RECENT_RECORDINGS`. |
 | S3-compatible storage | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `BUCKET_NAME`, `RECORDINGPREFIX` and `RECORDINGCDNURL`. Legacy `SPACESKEY`, `SPACESSECRET`, `SPACESENDPOINT` and `RECORDINGBUCKET` are accepted. Allow browser downloads from the UI origin. Leave `RECORDINGACL` unset for the bucket default. On stores that support object ACLs, `RECORDINGACL=public-read` makes each new recording public to anyone with the URL. |
 | WebRTC | Tuner `UDPMUXPORT`, `EXTERNALIP` and optional `EXTERNALIPV6` outside Fly. `MAXCONNECTIONS` defaults to 50, `MAXTUNEDCHANNELS` to 12. `SYSTEMIDS` defaults to the catalog. On the API set both `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` for temporary TURN credentials. |
 | Receiver | Ingester `PORT` defaults to UDP 8642. Use a private network. Turbine's native YAML can also send directly to a remote ingester and recording endpoint. |
@@ -151,22 +151,37 @@ Clients send keys in `X-Api-Key`. An unset write key disables its corresponding 
 
 ### Share recordings
 
-A home installation with neither `READ_KEY` nor `HISTORY_KEYS` allows anyone who reaches it to read the full history. Configure either setting to restrict normal readers to the most recent `RECENT_RECORDINGS` calls per channel (default 1,000). The first page warms a per-channel Redis sorted set keyed by recording time. Late transcripts update the matching call in place. The index grows with new calls up to the configured window and expires after ten minutes without updates. Missing pages and deeper history come from PostgreSQL. Set the same window on all API replicas.
+For an internet deployment, set `READ_KEY` for browser clients, `CACHE_KEYS` for integrations and `HISTORY_KEYS` for trusted archive readers. Use a different random value for each key. Generate one with `openssl rand -hex 32`. Both lists accept comma-separated keys. Remove a key and restart the API to revoke it. Only the browser key goes into the web build as `VITE_API_KEY`. Anyone using the website can see that key.
 
-- Set `READ_KEY` to require the shared browser key for normal reads and tuning. Compose supplies it as `VITE_API_KEY` during the build. Rebuild the web image after changing it. Leave it unset to allow anonymous listening and recent calls.
-- Set `HISTORY_KEYS` to a comma-separated list of unique random secrets. Generate one per integration, for example with `openssl rand -hex 32`. Remove an entry and restart the API to revoke it. A history key grants read access to older calls on the same allowed channels. It grants no uploads, administration or additional tuning privileges.
-- Keep individual history keys on a server. Never include them in a web bundle, a URL or a shared client. These controls govern API listings. Anyone with a public audio URL can still play that object until it expires.
+| Credential | Recording access | Other permissions |
+| --- | --- | --- |
+| `READ_KEY` | Redis only | Browser tuning and alias lookup |
+| One entry in `CACHE_KEYS` | Redis only | No additional permissions |
+| One entry in `HISTORY_KEYS` | PostgreSQL including time-based history | No additional permissions |
 
-Get the latest 20 calls for a talkgroup in the example catalog. The response is an array sorted newest first. Each item has a UTC `timestamp`, a `file_url` for the audio and a `transcription` when available.
+All three honor the channel restrictions. An empty home setup with none of these settings allows public reads on the ordinary listing routes, including older pages. If you configure any of the three, ordinary readers are limited to Redis. Set `READ_KEY` to require a credential for those routes. The separate history endpoint always requires a history or admin key. Keep both private. Anyone with a media URL may still have direct access to that audio.
+
+The API loads up to `RECENT_RECORDINGS` calls per channel (default 1,000) into Redis on startup. It maintains the index on uploads and late transcripts. The cap applies per channel and includes metadata, transcripts and audio URLs. Audio bytes stay in your media store. Quiet channels retain their entries. Set the same cap on each replica and size Redis for the number of channels times the cap. An empty cache or a page beyond its end returns an empty array for that channel. During startup results can be partial. A Redis error returns 503 for cache reads. These requests never refill from PostgreSQL.
+
+Request the latest 20 calls with the key issued to an integration.
 
 ```sh
-curl -H "X-Api-Key: $READ_KEY" \
+curl -H "X-Api-Key: $CACHE_KEY" \
   'http://127.0.0.1:8090/api/recordings/recent?system_id=42&tgids=101&limit=20'
 ```
 
-For a page that checks every few minutes, poll only while visible. Match by `correlation_id` or channel and timestamp so a later transcript updates the original call. The recent endpoint accepts comma-separated talkgroups and returns at most 500 records in total.
+This returns a newest-first array. A comma-separated list in `tgids` merges channels. Each call includes a UTC `timestamp` and `file_url`. The `transcription` may arrive later. Match updates by `correlation_id` when present or by system, channel and timestamp.
 
-For older calls use `/recordings/s42c101?limit=500&offset=500` with the same header. Read the array at `["42"]["101"]`. A single channel supports 500 calls per page. Multi-channel requests such as `/recordings/s42c101c102` support 10 per channel. Pages stop at the recent window unless you pass an individual history or admin key. Calls arriving between pages can cause duplicates. Archived audio may expire sooner than its transcript.
+For per-channel pages use `/recordings/s42c101?limit=500&offset=500`. Read the array at `["42"]["101"]`. A single channel supports 500 calls per page. Multi-channel requests like `/recordings/s42c101c102` support 10 per channel. New calls can shift offsets. With a history key both listing routes query PostgreSQL directly.
+
+Use the archive endpoint to read one channel over a stable time interval.
+
+```sh
+curl -H "X-Api-Key: $HISTORY_KEY" \
+  'http://127.0.0.1:8090/api/recordings/history?system_id=42&tgid=101&since=2026-01-01T00:00:00Z&before=2026-01-02T00:00:00Z&limit=100'
+```
+
+Both RFC 3339 timestamps are optional. `since` is inclusive and `before` is exclusive. The result contains `recordings` in descending time order, `has_more` and `next_cursor`. When more calls exist, pass the cursor as the next `before` value, keeping the same channel and `since`. The default page size is 100 and the maximum is 500. Archived audio may expire sooner than its transcript.
 
 ## Optional workers
 

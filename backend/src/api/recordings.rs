@@ -43,10 +43,16 @@ impl sqlx::FromRow<'_, PgRow> for Call {
     }
 }
 
-async fn channel(db: &PgPool, sys: i32, tg: i32, limit: i32, offset: i32) -> Result<Vec<Call>> {
-    Ok(sqlx::query_as(&format!(
+async fn channel(
+    db: &PgPool,
+    sys: i32,
+    tg: i32,
+    limit: i32,
+    offset: i32,
+) -> sqlx::Result<Vec<Call>> {
+    sqlx::query_as(&format!(
         "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2 ORDER BY ts DESC LIMIT $3 OFFSET $4"
-    )).bind(sys).bind(tg).bind(limit).bind(offset).fetch_all(db).await?)
+    )).bind(sys).bind(tg).bind(limit).bind(offset).fetch_all(db).await
 }
 
 #[derive(Deserialize)]
@@ -124,20 +130,12 @@ pub(super) async fn upload(State(s): State<App>, mut parts: Multipart) -> Result
     Ok(Json(json!({"ok":true})))
 }
 
+pub(super) fn maintain_cache(s: App) {
+    tokio::spawn(cache::maintain(s));
+}
+
 async fn broadcast(s: &Api, rev: Option<String>, saved: &Call) -> Result<()> {
-    let (sys, tg) = (saved.system_id, saved.tgid);
-    if cache::update(s, rev, saved).await? {
-        return Ok(());
-    }
-    let items = single(s, sys, tg, 5, 0).await?;
-    s.bus
-        .write
-        .clone()
-        .publish::<_, _, ()>(
-            format!("recordings:updated:{sys}:{tg}"),
-            serde_json::to_vec(&items)?,
-        )
-        .await?;
+    cache::update(s, rev, saved).await?;
     Ok(())
 }
 
@@ -245,21 +243,16 @@ pub(super) async fn list(
     let limit = q.limit(5).min(if groups.len() > 1 { 10 } else { 500 });
     let offset = q.offset.max(0);
     let limit = page_size(limit, offset, s.recent_recordings, s.keys.full_history(&h));
-    Ok(Json(page_for_channels(&s, groups, limit, offset).await?))
+    if s.keys.full_history(&h) {
+        Ok(Json(database_pages(&s.db, groups, limit, offset).await?))
+    } else {
+        Ok(Json(cache::pages(&s.bus, groups, limit, offset).await?))
+    }
 }
 
-async fn single(s: &Api, sys: i32, tg: i32, limit: i32, offset: i32) -> Result<Vec<Call>> {
-    let mut pages = page_for_channels(s, BTreeSet::from([(sys, tg)]), limit, offset).await?;
-    Ok(pages
-        .entry(sys)
-        .or_default()
-        .remove(&tg)
-        .unwrap_or_default())
-}
-
-async fn page_for_channels(
-    s: &Api,
-    mut groups: BTreeSet<(i32, i32)>,
+async fn database_pages(
+    db: &PgPool,
+    groups: BTreeSet<(i32, i32)>,
     limit: i32,
     offset: i32,
 ) -> Result<ChannelCalls> {
@@ -267,16 +260,12 @@ async fn page_for_channels(
     for &(sys, tg) in &groups {
         out.entry(sys).or_default().insert(tg, Vec::new());
     }
-    if limit == 0 || groups.is_empty() {
-        return Ok(out);
-    }
-    let versions = cache::read(s, &mut groups, &mut out, limit, offset).await;
     if groups.is_empty() {
         return Ok(out);
     }
     let rows = if groups.len() == 1 {
-        let (sys, tg) = groups.pop_first().ok_or(BAD)?;
-        channel(&s.db, sys, tg, limit, offset).await?
+        let (sys, tg) = groups.into_iter().next().ok_or(BAD)?;
+        channel(db, sys, tg, limit, offset).await?
     } else {
         let (systems, tgids): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
         // One bounded backwards index scan per selected channel, in one round trip.
@@ -289,7 +278,7 @@ async fn page_for_channels(
         .bind(tgids)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&s.db)
+        .fetch_all(db)
         .await?
     };
     for row in rows {
@@ -299,7 +288,6 @@ async fn page_for_channels(
             .or_default()
             .push(row);
     }
-    cache::fill(s, versions, &out).await;
     Ok(out)
 }
 pub(super) async fn recent(
@@ -312,31 +300,87 @@ pub(super) async fn recent(
     }
     let sys = q.system_id.unwrap_or(s.catalog.primary() as i32);
     let admin = s.keys.admin(&h);
-    let ids: Vec<i32> = q
-        .tgids
-        .split(',')
-        .filter_map(|id| id.trim().parse().ok())
-        .filter(|&tg| admin || s.catalog.allowed(sys as u32, tg as u32))
-        .collect();
+    if sys <= 0 {
+        return Err(BAD);
+    }
+    let mut ids = BTreeSet::new();
+    for token in q.tgids.split(',') {
+        let tg = token.parse::<i32>().ok().filter(|v| *v > 0).ok_or(BAD)?;
+        if admin || s.catalog.allowed(sys as u32, tg as u32) {
+            ids.insert(tg);
+        }
+        if ids.len() > 256 {
+            return Err(BAD);
+        }
+    }
     let limit = page_size(
         q.limit(100),
         0,
         s.recent_recordings,
         s.keys.full_history(&h),
     );
-    let rows = match ids.as_slice() {
-        [] => Vec::new(),
-        [tg] => single(&s, sys, *tg, limit, 0).await?,
-        _ => sqlx::query_as(&format!(
-            "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC LIMIT $3"
-        ))
-        .bind(sys)
-        .bind(ids)
-        .bind(limit)
-        .fetch_all(&s.db)
-        .await?,
-    };
+    let ids = Vec::from_iter(ids);
+    if ids.is_empty() {
+        return Ok(Json(vec![]));
+    }
+    if !s.keys.full_history(&h) {
+        return Ok(Json(cache::recent(&s.bus, sys, &ids, limit).await?));
+    }
+    let rows = sqlx::query_as(&format!(
+        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC,tgid LIMIT $3"
+    )).bind(sys).bind(ids).bind(limit).fetch_all(&s.db).await?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Archive {
+    system_id: i32,
+    tgid: i32,
+    since: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
+    limit: Option<i32>,
+}
+
+// Within one channel the timestamp is unique, so it is a stable exclusive cursor.
+pub(super) async fn archive(
+    State(s): State<App>,
+    Query(q): Query<Archive>,
+    h: HeaderMap,
+) -> Result {
+    let limit = q.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit)
+        || q.system_id <= 0
+        || q.tgid <= 0
+        || matches!((q.since,q.before), (Some(lo),Some(hi)) if lo >= hi)
+    {
+        return Err(BAD);
+    }
+    if !s.keys.admin(&h) && !s.catalog.allowed(q.system_id as u32, q.tgid as u32) {
+        return Err(MISSING);
+    }
+    let mut rows: Vec<Call> = sqlx::query_as(&format!(
+        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2
+         AND ts >= coalesce($3::timestamp, '-infinity'::timestamp)
+         AND ts < coalesce($4::timestamp, 'infinity'::timestamp)
+         ORDER BY ts DESC LIMIT $5"
+    ))
+    .bind(q.system_id)
+    .bind(q.tgid)
+    .bind(q.since.map(|t| t.naive_utc()))
+    .bind(q.before.map(|t| t.naive_utc()))
+    .bind(limit + 1)
+    .fetch_all(&s.db)
+    .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let cursor = if more {
+        rows.last().map(|r| r.timestamp)
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({"recordings":rows,"has_more":more,"next_cursor":cursor}),
+    ))
 }
 
 #[derive(Deserialize, Default)]

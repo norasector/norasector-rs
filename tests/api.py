@@ -27,7 +27,8 @@ def request(route, key=None, body=None, expect=200, mime="application/json"):
         assert e.code == expect, (route, e, e.read())
 
 
-assert request("/healthz")["ok"]
+if sys.argv[1:] != ["offline"]:
+    assert request("/healthz")["ok"]
 region = request("/api/region")
 system = region["systems"][0]
 channels = request(f"/systems/{system}")[0]["departments"]
@@ -46,6 +47,20 @@ key = str(uuid.uuid4())
 meta = dict(system_id=system, tgid=tg, timestamp=now.isoformat(), length_ms=1200,
             correlation_id=key, source_ids=[-1,src], speakers=[dict(src=src,pos=0),dict(src=0,pos=0)])
 tx = dict(system_id=system,tgid=tg,correlation_id=key,transcription="test transcript",src_ids=str(src))
+if sys.argv[1:] in (["cold"], ["offline"]):
+    empty = sys.argv[1]=="cold"
+    for access in os.environ["CACHE_KEYS"].split(",") + [os.environ["READ_KEY"]]:
+        page=request(f"/recordings/s{system}c{tg}?limit=2",access)[str(system)][str(tg)]
+        assert len(page)==(0 if empty else 2)
+        for channels in [str(tg),f"{tg},{tg},99999,{encrypted}"]:
+            assert request(f"/api/recordings/recent?system_id={system}&tgids={channels}",access)==page
+        assert request(f"/recordings/s{system}c{tg}c99999",access)[str(system)][str(tg)]==page
+    if empty:
+        history=os.environ["HISTORY_KEYS"].split(",")[0]
+        assert request(f"/api/recordings/history?system_id={system}&tgid={tg}",history)["recordings"]
+    print("Redis-only access verified:",sys.argv[1])
+    sys.exit(0)
+
 if sys.argv[1:] == ["history"]:
     public = os.environ["READ_KEY"]
     keys = os.environ["HISTORY_KEYS"].split(",")
@@ -98,6 +113,29 @@ if sys.argv[1:] == ["history"]:
         request("/api/transcriptions", history, {}, 403)
         request("/api/talkers/proposals", history, expect=403)
         request("/sdp", history, {}, 403)
+    archive=f"/api/recordings/history?system_id={system}&tgid={tg}"
+    for k in os.environ["CACHE_KEYS"].split(","):
+        assert calls(k,0)==head and calls(k,2)==[]
+        assert request(recent,k)==head
+        assert request(recent+f",{tg},99999,{encrypted}",k)==head
+        assert str(encrypted) not in request(route+f"c{encrypted}",k)[str(system)]
+        request("/sdp",k,{},403)
+        request("/api/talkers/aliases",k,expect=403)
+        request("/api/transcribe/recordings",k,expect=403)
+        request("/api/transcriptions",k,{},403)
+        request("/recordings",k,{},403)
+    for k in [None,public,WRITER,"invalid"]+os.environ["CACHE_KEYS"].split(","):
+        request(archive,k,expect=403)
+    for k in keys:
+        first=request(archive+"&limit=2",k)
+        assert first["recordings"]==head and first["has_more"]
+        cursor=first["next_cursor"]
+        older=request(archive+"&limit=2&before="+cursor,k)
+        assert [r["correlation_id"] for r in older["recordings"]]==[ids[1],ids[0]]
+        assert request(archive+"&since="+cursor,k)["recordings"]==head
+        request(archive+"&before="+cursor+"&since="+cursor,k,expect=400)
+        request(archive+"&limit=501",k,expect=400)
+        request(f"/api/recordings/history?system_id={system}&tgid={encrypted}",k,expect=404)
     print("Recording access levels passed")
     sys.exit(0)
 

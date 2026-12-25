@@ -58,6 +58,7 @@ struct Api {
 struct Keys {
     admin: Option<String>,
     read: Option<String>,
+    cache: Vec<String>,
     history: Vec<String>,
     recording: Option<String>,
 }
@@ -70,21 +71,28 @@ impl Keys {
                     .is_some_and(|h| h.as_bytes() == k.as_bytes())
         })
     }
+    fn contains(h: &HeaderMap, keys: &[String]) -> bool {
+        h.get("x-api-key")
+            .is_some_and(|v| keys.iter().any(|k| v.as_bytes() == k.as_bytes()))
+    }
     fn history_key(&self, h: &HeaderMap) -> bool {
-        h.get("x-api-key").is_some_and(|value| {
-            self.history
-                .iter()
-                .any(|key| value.as_bytes() == key.as_bytes())
-        })
+        Self::contains(h, &self.history)
     }
     fn full_history(&self, h: &HeaderMap) -> bool {
-        (self.read.is_none() && self.history.is_empty()) || self.history_key(h) || self.admin(h)
+        (self.read.is_none() && self.cache.is_empty() && self.history.is_empty())
+            || self.history_key(h)
+            || self.admin(h)
+    }
+    fn recordings(&self, h: &HeaderMap) -> bool {
+        self.may_read(h) || Self::contains(h, &self.cache) || self.history_key(h)
     }
     fn admin(&self, h: &HeaderMap) -> bool {
         Self::matches(h, &self.admin)
     }
     fn may_read(&self, h: &HeaderMap) -> bool {
-        self.read.is_none() || Self::matches(h, &self.read) || self.admin(h)
+        (self.read.is_none() && !Self::contains(h, &self.cache) && !self.history_key(h))
+            || Self::matches(h, &self.read)
+            || self.admin(h)
     }
 }
 
@@ -94,12 +102,11 @@ async fn authenticate(State(app): State<App>, req: Request, next: Next) -> Respo
         ("POST", "/recordings" | "/api/transcriptions") => Keys::matches(h, &app.keys.recording),
         ("POST", "/summary") => app.keys.admin(h) || Keys::matches(h, &app.keys.recording),
         ("POST", "/sdp") | ("GET", "/api/talkers/aliases") => app.keys.may_read(h),
+        ("GET", "/api/recordings/history") => app.keys.history_key(h) || app.keys.admin(h),
         ("GET", "/api/recordings/recent") => {
-            app.keys.may_read(h) || app.keys.history_key(h) || Keys::matches(h, &app.keys.recording)
+            app.keys.recordings(h) || Keys::matches(h, &app.keys.recording)
         }
-        ("GET", path) if path.starts_with("/recordings/") => {
-            app.keys.may_read(h) || app.keys.history_key(h)
-        }
+        ("GET", path) if path.starts_with("/recordings/") => app.keys.recordings(h),
         _ => app.keys.admin(h),
     };
     if !allowed {
@@ -125,21 +132,26 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
     sqlx::query("SELECT 1 FROM recordings LIMIT 0")
         .execute(&db)
         .await?;
-    let keys = Keys {
-        admin: optional("ADMIN_KEY"),
-        read: optional("READ_KEY"),
-        history: optional("HISTORY_KEYS")
+    let reader_keys = |name: &str| -> Vec<String> {
+        optional(name)
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
-            .collect(),
+            .collect()
+    };
+    let keys = Keys {
+        admin: optional("ADMIN_KEY"),
+        read: optional("READ_KEY"),
+        cache: reader_keys("CACHE_KEYS"),
+        history: reader_keys("HISTORY_KEYS"),
         recording: optional("RECORDING_KEY"),
     };
     let configured: Vec<_> = [&keys.admin, &keys.read, &keys.recording]
         .into_iter()
         .flatten()
+        .chain(&keys.cache)
         .chain(&keys.history)
         .collect();
     anyhow::ensure!(
@@ -164,6 +176,7 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
             .timeout(Duration::from_secs(5))
             .build()?,
     });
+    recordings::maintain_cache(state.clone());
     let mut router = Router::new()
         .route("/sdp", post(signaling::offer))
         .route(
@@ -172,6 +185,7 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
         )
         .route("/recordings/{channels}", get(recordings::list))
         .route("/api/recordings/recent", get(recordings::recent))
+        .route("/api/recordings/history", get(recordings::archive))
         .route("/api/transcriptions", post(recordings::transcribe))
         .route("/api/transcribe/recordings", get(recordings::page))
         .route(

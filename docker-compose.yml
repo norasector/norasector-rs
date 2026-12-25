@@ -57,6 +57,7 @@ services:
       REDISHOST: redis:6379
       DATABASE_URL: postgres://norasector:${POSTGRES_PASSWORD:-localdev}@postgres/norasector?sslmode=disable
       READ_KEY: ${READ_KEY:-}
+      CACHE_KEYS: ${CACHE_KEYS:-}
       HISTORY_KEYS: ${HISTORY_KEYS:-}
       RECENT_RECORDINGS: ${RECENT_RECORDINGS:-1000}
       ADMIN_KEY: ${ADMIN_KEY:-}
