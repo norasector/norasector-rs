@@ -1,13 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import L from 'leaflet';
+  import MapControls from './MapControls.svelte';
   import 'leaflet/dist/leaflet.css';
   import { getAppState } from '../../lib/state/app.svelte';
-  import { getActivityState, isTuned } from '../../lib/state/activity.svelte';
+  import { getActivityState, isSpeaking, isTuned } from '../../lib/state/activity.svelte';
   import { getIncidentsState } from '../../lib/state/incidents.svelte';
   import { getPlaybackState } from '../../lib/state/playback.svelte';
   import { getAircraftState, type Aircraft } from '../../lib/state/aircraft.svelte';
-  import { aircraftSvg } from '../../lib/utils/aircraft-icons';
   import { region } from '../../lib/api/systems';
   import { fetchLayer } from '../../lib/api/layers';
   import { formatRelativeTime, formatTime } from '../../lib/utils/format';
@@ -51,12 +51,17 @@
   let animFrameId: number;
 
   function getAircraftIcon(ac: Aircraft): L.DivIcon {
-    const svg = aircraftSvg(ac.type);
+    // The heading vector rotates around the reported position.
+    const color = ac.type === 'medevac' ? '#ff988d' : ac.type === 'helicopter' ? '#92c9ee' : '#ebd099';
     return L.divIcon({
-      html: `<div class="aircraft-marker" style="transform: rotate(${ac.track}deg); transform-origin: center center;">${svg}</div>`,
+      html: `<svg class="aircraft-marker" width="32" height="32" viewBox="0 0 32 32"
+        style="transform: rotate(${Number(ac.track)}deg)" aria-hidden="true">
+        <path d="M16 1v10" stroke="${color}" stroke-width="1.5"/>
+        <path d="M16 7L23 24L16 20L9 24Z" fill="${color}" stroke="#101820" stroke-width="1.5"/>
+      </svg>`,
       className: '',
-      iconSize: [48, 48],
-      iconAnchor: [24, 24],
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
     });
   }
 
@@ -79,7 +84,7 @@
 
     for (const [, state] of aircraftMarkers) {
       const elapsed = now - state.startTime;
-      const t = Math.min(elapsed / duration, 1);
+      const t = reducedMotion ? 1 : Math.min(elapsed / duration, 1);
 
       const lat = lerp(state.prevLat, state.targetLat, t);
       const lon = lerp(state.prevLon, state.targetLon, t);
@@ -96,109 +101,57 @@
     // Periodic stale sweep every 5s in case no new updates arrive
     if (now - lastStaleCheck > 5000) {
       lastStaleCheck = now;
-      const wallNow = Date.now();
       for (const [hex, state] of aircraftMarkers) {
         // Check if the aircraft state hasn't been updated in 30s
         // We approximate by checking if startTime is old and animation is done
         if (now - state.startTime > 30_000) {
           aircraftLayer?.removeLayer(state.marker);
           aircraftMarkers.delete(hex);
+          const trail = trailLines.get(hex);
+          if (trail) trailLayer.removeLayer(trail);
+          trailLines.delete(hex);
         }
       }
     }
 
-    animFrameId = requestAnimationFrame(animateAircraft);
+    if (aircraftMarkers.size) animFrameId = requestAnimationFrame(animateAircraft);
+    else animFrameId = 0;
   }
 
+  let zones = $state(true);
+  let live = $state(true);
+  let ended = $state(false);
+  let aircraft = $state(true);
+  let zoom = $state(region.zoom);
+  const carto = import.meta.env.VITE_CARTO_KEY;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const styles = {
+    quiet: { color: '#94adbe', weight: 0.85, opacity: 0.42, fillOpacity: 0.018 },
+    tuned: { color: 'var(--tuned)', weight: 1, opacity: 0.68, fillOpacity: 0.09 },
+    traffic: { color: 'var(--traffic)', weight: 1.7, opacity: 0.95, fillOpacity: 0.20 },
+    live: { color: 'var(--live)', weight: 2, opacity: 1, fillOpacity: 0.26 },
+    replay: { color: 'var(--replay)', weight: 2, opacity: 1, fillOpacity: 0.23 },
+  } satisfies Record<string,L.PathOptions>;
+  type ZoneState = keyof typeof styles;
   interface MapShape {
-    key: number;
-    name: string;
-    department_name: string;
-    system_id: number;
-    geometry: any;
+    system: number;
     channels: ChannelInfo[];
-    tgids?: number[];
-    precinct?: string;
-    sector?: string;
-    active: boolean;
-    tuned: boolean;
-    playback: boolean;
-    layer?: L.GeoJSON;
+    layer: L.GeoJSON;
+    state: ZoneState;
   }
-
-  let shapes: MapShape[] = [];
-  let shapesByKey = new Map<number, MapShape>();
-
-  const defaultColor = '#4a9eff';
-  const defaultWeight = 1;
-
-  function getShapeStyle(shape: MapShape): L.PathOptions {
-    if (shape.playback) {
-      return { weight: 2.5, color: '#ec4899', fillOpacity: 0.35 };
-    } else if (shape.active && shape.tuned) {
-      return { weight: 2, color: '#f97316', fillOpacity: 0.3 };
-    } else if (shape.active) {
-      return { weight: 1.5, color: '#60a5fa', fillOpacity: 0.2 };
-    } else if (shape.tuned) {
-      return { weight: 1, color: '#22c55e', fillOpacity: 0.15 };
-    }
-    return { weight: defaultWeight, color: defaultColor, fillOpacity: 0.08 };
-  }
-
-  // Inline SVG icon paths for incident markers (rendered inside Leaflet divIcon)
-  // Each is designed for a 20x20 viewBox, stroke-based, white fill on dark bg
-  const incidentIcons = {
-    // Siren — dome/cup shape with light rays
-    serious: `<path d="M4 15h12v-2H4z" fill="white" opacity="0.9"/><path d="M5 13V9a5 5 0 0110 0v4z" fill="white" opacity="0.9"/><path d="M10 3v2M3 7l1.5 1M17 7l-1.5 1" stroke="white" stroke-width="1.5" stroke-linecap="round"/>`,
-    // Cross — medical
-    aid: `<path d="M7.5 4h5v4.5H17v5h-4.5V18h-5v-4.5H3v-5h4.5V4z" fill="white" opacity="0.9"/>`,
-    // Pill capsule
-    lowAcuity: `<rect x="2" y="6" width="16" height="8" rx="4" fill="none" stroke="white" stroke-width="1.8"/><path d="M10 6v8" stroke="white" stroke-width="1.5"/><rect x="10" y="6" width="8" height="8" rx="4" fill="white" opacity="0.35"/>`,
-    // Flame — jagged edges with inner flicker
-    fire: `<path d="M10 1.5 L8 5 L5.5 4 L5 8 L3 7.5 C3 12 5.5 18 10 18 C14.5 18 17 12 17 7.5 L15 8 L14.5 4 L12 5 Z" fill="white" opacity="0.95"/><path d="M10 8 L9 10 L7.5 9.5 C7.5 12 8.5 15 10 15 C11.5 15 12.5 12 12.5 9.5 L11 10 Z" fill="currentColor" opacity="0.25"/>`,
-  };
+  const shapes: MapShape[] = [];
 
   function getIncidentIcon(incident: Incident & { serious?: boolean }): L.DivIcon {
-    let iconSvg: string;
-    let color: string;
-    let stroke: string | undefined;
-    if (incident.serious) {
-      iconSvg = incidentIcons.serious;
-      color = '#dc2626';
-    } else if (/aid|medic/i.test(incident.type)) {
-      iconSvg = incidentIcons.aid;
-      color = '#2563eb';
-    } else if (/low acuity|overdose/i.test(incident.type)) {
-      iconSvg = incidentIcons.lowAcuity;
-      color = '#7c3aed';
-    } else {
-      iconSvg = incidentIcons.fire;
-      color = '#ea580c';
-      stroke = '#facc15';
-    }
-    const strokeColor = stroke || 'rgba(255,255,255,0.9)';
-    const strokeWidth = stroke ? '1.5' : '0.75';
-
-    const activeClass = incident.active ? 'incident-marker-active' : 'incident-marker-inactive';
-    const size = incident.active ? 44 : 36;
-    const iconSize = incident.active ? 20 : 16;
-    const iconOffset = 22 - iconSize / 2;
-    // Marker: pin shape with embedded SVG icon
-    // viewBox is 44x56: 44 wide circle area + 12px triangular point
-    const html = `<div class="incident-marker ${activeClass}">
-      <svg width="${size}" height="${size * 56/44}" viewBox="0 0 44 56" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <path d="M22 56 L12 40 A21 21 0 1 1 32 40 Z" fill="${color}" stroke="${strokeColor}" stroke-width="${strokeWidth}"/>
-        <circle cx="22" cy="22" r="16" fill="rgba(0,0,0,0.25)"/>
-        <svg x="${iconOffset}" y="${iconOffset}" width="${iconSize}" height="${iconSize}" viewBox="0 0 20 20">${iconSvg}</svg>
-      </svg>
-    </div>`;
-
-    const anchor: [number, number] = [size / 2, size * 56 / 44];
+    const symbol = incident.serious ? 'priority'
+      : /aid|medic|low acuity|overdose/i.test(incident.type) ? 'medical'
+      : /fire|RED|alarm/i.test(incident.type) ? 'fire' : 'other';
     return L.divIcon({
-      html,
-      className: '',
-      iconSize: [size, size * 56 / 44],
-      iconAnchor: anchor,
+      html: `<span aria-hidden="true" class="incident-symbol ${symbol}"></span>`,
+      className: 'incident-marker ' + (incident.active ? 'current' : 'ended'),
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+      popupAnchor: [0, -9],
     });
   }
 
@@ -223,9 +176,14 @@
       center: region.center,
       zoom: region.zoom,
       maxZoom: 19,
+      minZoom: 1,
+      zoomControl: false,
+      zoomAnimation: !reducedMotion,
+      fadeAnimation: !reducedMotion,
     });
+    map.attributionControl.setPrefix(false);
+    map.on('zoomend', () => zoom = map.getZoom());
 
-    const carto = import.meta.env.VITE_CARTO_KEY;
     const url = carto
       ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=' + encodeURIComponent(carto)
       : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
@@ -239,7 +197,6 @@
     incidentLayer = L.layerGroup().addTo(map);
     aircraftLayer = L.layerGroup().addTo(map);
     trailLayer = L.layerGroup().addTo(map);
-    animFrameId = requestAnimationFrame(animateAircraft);
 
     // Global event delegation for incident recording links
     function handleRecordingClick(ev: MouseEvent) {
@@ -294,10 +251,22 @@
     // Trigger reactivity on items, tunedTgids, and playback channel
     void items.length;
     void Object.keys(tunedTgids).length;
+    void activityState.activeChannel;
     void pb.activeSystemId;
     void pb.activeTgid;
 
     updateShapeStyles();
+  });
+
+  $effect(() => {
+    if (!map) return;
+    function visible(group: L.LayerGroup, show: boolean) {
+      if (show) group.addTo(map);
+      else group.remove();
+    }
+    visible(geoJsonLayer, zones);
+    visible(aircraftLayer, aircraft);
+    visible(trailLayer, aircraft);
   });
 
   // Update incident markers
@@ -308,6 +277,7 @@
     incidentLayer.clearLayers();
 
     for (const incident of incidents) {
+      if (incident.active ? !live : !ended) continue;
       const enriched = {
         ...incident,
         serious: isIncidentSerious(incident),
@@ -315,9 +285,12 @@
 
       const marker = L.marker([incident.latitude, incident.longitude], {
         icon: getIncidentIcon(enriched),
+        title: `${incident.type} · ${incident.address}`,
+        riseOnHover: true,
         zIndexOffset: incident.active ? (enriched.serious ? 2000 : 1000) : 0,
       });
 
+      marker.bindTooltip(escapeText(incident.type), { direction: 'top', offset: [0, -14] });
       const relevantChannels = getRelevantChannels(enriched);
 
       const statusClass = incident.active ? 'incident-active' : 'incident-ended';
@@ -329,7 +302,7 @@
           <span class="incident-popup-tag incident-time">${formatTime(incident.datetime)}, ${formatRelativeTime(incident.datetime)}</span>
         </div>
         <div class="incident-popup-tags">
-          <span class="incident-popup-tag incident-location">\u{1F4CD} ${escapeText(incident.address)}</span>
+          <span class="incident-popup-tag incident-location">${escapeText(incident.address)}</span>
           <span class="incident-popup-tag incident-id">${escapeText(incident.incident_id)}</span>
         </div>
         <div class="incident-popup-tags">
@@ -386,8 +359,10 @@
         // New aircraft — create marker
         const marker = L.marker([ac.lat, ac.lon], {
           icon: getAircraftIcon(ac),
+          title: ac.label || ac.callsign || ac.hex,
           zIndexOffset: 3000,
         });
+        marker.bindTooltip(escapeText(ac.label || ac.callsign || ac.hex), { direction: 'top', offset: [0, -13] });
         marker.bindPopup(aircraftPopup(ac), { maxWidth: 250, minWidth: 180 });
         marker.addTo(aircraftLayer);
 
@@ -403,6 +378,8 @@
         });
       }
     }
+
+    if (aircraftMarkers.size && !animFrameId) animFrameId = requestAnimationFrame(animateAircraft);
 
     // Update trail polylines
     const trailColors: Record<string, string> = {
@@ -480,21 +457,11 @@
       const sysMap = appState.systemByTGID;
 
       geoJsonLayer.clearLayers();
-      shapes = [];
-      shapesByKey.clear();
+      shapes.length = 0;
 
       for (const { systemId, layer } of layers) {
         for (const dept of Object.values(layer.departments)) {
           for (const zone of dept.zones) {
-            // Simple hash from stringified geometry
-            const geoStr = JSON.stringify(zone.geometry);
-            let hash = 0;
-            for (let i = 0; i < geoStr.length; i++) {
-              const chr = geoStr.charCodeAt(i);
-              hash = ((hash << 5) - hash) + chr;
-              hash |= 0;
-            }
-
             const channels: ChannelInfo[] = [];
             if (zone.tgids) {
               for (const tgid of zone.tgids) {
@@ -503,24 +470,8 @@
               }
             }
 
-            const shape: MapShape = {
-              key: hash,
-              name: zone.name,
-              department_name: dept.name,
-              system_id: systemId,
-              geometry: zone.geometry,
-              channels,
-              tgids: zone.tgids,
-              precinct: zone.precinct,
-              sector: zone.sector,
-              active: false,
-              tuned: false,
-              playback: false,
-            };
-
-            const geoJson = L.geoJSON(zone.geometry as any, {
-              style: () => getShapeStyle(shape),
-            });
+            const geoJson = L.geoJSON(zone.geometry, { style: styles.quiet });
+            geoJson.bindTooltip(escapeText(zone.name), { sticky: true, direction: 'top' });
 
             // Popup with channel links
             let popupHtml = `<div class="incident-popup">
@@ -530,9 +481,9 @@
             if (zone.sector) popupHtml += `<div class="incident-popup-row"><span class="incident-popup-label">Sector</span> ${escapeText(zone.sector)}</div>`;
 
             if (channels.length > 0) {
-              popupHtml += `<div class="incident-popup-recordings"><span class="incident-popup-label">Channels (tap to tune)</span>`;
+              popupHtml += `<div class="incident-popup-recordings"><span class="incident-popup-label">Tune a channel</span>`;
               for (const ch of channels) {
-                popupHtml += `<a href="#" class="zone-tune-link" data-sysid="${shape.system_id}" data-tgid="${ch.tgid}">${escapeText(ch.name)}</a>`;
+                popupHtml += `<a href="#" class="zone-tune-link" data-sysid="${systemId}" data-tgid="${ch.tgid}">${escapeText(ch.name)}</a>`;
               }
               popupHtml += '</div>';
             }
@@ -541,12 +492,9 @@
             geoJson.bindPopup(popupHtml);
             geoJson.addTo(geoJsonLayer);
 
-            shape.layer = geoJson;
-            shapes.push(shape);
-            shapesByKey.set(hash, shape);
+            shapes.push({ system: systemId, channels, layer: geoJson, state: 'quiet' });
           }
         }
-
       }
       updateShapeStyles();
     } catch (e) {
@@ -554,59 +502,78 @@
     }
   }
 
+  // Activity changes twice a second. Only invalidate paths whose state changed.
   function updateShapeStyles() {
-    if (!shapes.length) return;
-
-    // Build tgid -> shapes mapping
-    const shapesByTgid: Record<number, Record<number, MapShape[]>> = {};
+    const now = Date.now();
     for (const shape of shapes) {
-      shape.active = false;
-      shape.tuned = false;
-      shape.playback = false;
-
-      for (const ch of shape.channels) {
-        if (isTuned(shape.system_id, ch.tgid)) {
-          shape.tuned = true;
+      const { system, channels } = shape;
+      const replay = system === pb.activeSystemId && channels.some(ch => ch.tgid === pb.activeTgid);
+      const tuned = channels.some(ch => isTuned(system, ch.tgid));
+      let state: ZoneState = tuned ? 'tuned' : 'quiet';
+      for (const ch of channels) {
+        const current = activityState.activeChannel;
+        if (current.system_id === system && current.tgid === ch.tgid) {
+          state = 'live';
+          break;
         }
-        if (!shapesByTgid[shape.system_id]) shapesByTgid[shape.system_id] = {};
-        if (!shapesByTgid[shape.system_id][ch.tgid]) shapesByTgid[shape.system_id][ch.tgid] = [];
-        shapesByTgid[shape.system_id][ch.tgid].push(shape);
+        if (isSpeaking(system, ch.tgid, now)) state = 'traffic';
       }
-    }
-
-    // Mark active from activity
-    for (const item of activityState.activityItems) {
-      const sysShapes = shapesByTgid[item.system_id];
-      if (sysShapes) {
-        const byTgid = sysShapes[item.tgid];
-        if (byTgid && item.last_seen_ms < 500) {
-          for (const s of byTgid) {
-            s.active = true;
-          }
-        }
-      }
-    }
-
-    // Mark playback-highlighted shapes
-    if (pb.activeSystemId != null && pb.activeTgid != null) {
-      const sysShapes = shapesByTgid[pb.activeSystemId];
-      if (sysShapes) {
-        const byTgid = sysShapes[pb.activeTgid];
-        if (byTgid) {
-          for (const s of byTgid) {
-            s.playback = true;
-          }
-        }
-      }
-    }
-
-    // Apply styles
-    for (const shape of shapes) {
-      if (shape.layer) {
-        shape.layer.setStyle(getShapeStyle(shape));
+      if (replay) state = 'replay';
+      if (state !== shape.state) {
+        shape.layer.setStyle(styles[state]);
+        shape.state = state;
       }
     }
   }
 </script>
 
-<div bind:this={mapEl} class="h-full w-full" data-tour="map"></div>
+<div class="radio-map" data-tour="map">
+  <div bind:this={mapEl} class="canvas" class:streets={!carto}></div>
+  <MapControls
+    bind:zones bind:live bind:ended bind:aircraft {zoom} minZoom={1} maxZoom={19}
+    changeZoom={step => map.setZoom(zoom + step, { animate: !reducedMotion })}
+    reset={() => map.setView(region.center, region.zoom, { animate: !reducedMotion })}
+  />
+</div>
+
+<style>
+  .radio-map {
+    --tuned: #69cabb;
+    --traffic: #78baff;
+    --live: #ff984d;
+    --replay: #f4a0ce;
+    position: relative;
+    width: 100%;
+    height: 100%;
+    container-type: size;
+    isolation: isolate;
+  }
+  .canvas {
+    height: 100%;
+    z-index: 0;
+    background: #141b21;
+    font: 13px system-ui, sans-serif;
+  }
+  .canvas :global(.leaflet-tile-pane) { filter: brightness(1.32) contrast(0.93) sepia(0.18) hue-rotate(160deg); }
+  .streets :global(.leaflet-tile-pane) { filter: invert(1) hue-rotate(180deg) saturate(0.45) brightness(1.12) contrast(0.88); }
+  .canvas :global(.leaflet-interactive) { transition: fill-opacity 160ms, stroke-opacity 160ms; }
+  @media (hover: hover) {
+    .canvas :global(path.leaflet-interactive:hover) { stroke: #d8f1ff; stroke-opacity: 1; fill-opacity: 0.19; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .canvas :global(.leaflet-interactive) { transition: none; }
+  }
+  .canvas :global(.leaflet-control-attribution) {
+    background: #141b21e8; color: #a4b4c1; font-size: 10px; border-radius: 6px 0 0; padding: 3px 7px;
+  }
+  .canvas :global(.leaflet-control-attribution a) { color: #e0e8ed; }
+  .canvas :global(.leaflet-tooltip) {
+    background: #141b21;
+    color: #f1f6fa;
+    border: 1px solid #425767;
+    border-radius: 6px;
+    font-weight: 600;
+    padding: 5px 9px;
+  }
+  .canvas :global(.leaflet-tooltip-top::before) { border-top-color: #425767; }
+</style>

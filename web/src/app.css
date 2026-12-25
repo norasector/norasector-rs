@@ -46,20 +46,20 @@ body {
   background: #0a0a0a;
 }
 .leaflet-popup-content-wrapper {
-  background: #141414 !important;
+  background: #141b21 !important;
   color: #e5e5e5 !important;
   border: 1px solid #2a2a2a !important;
   border-radius: 8px !important;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5) !important;
-  font-family: 'Inter', system-ui, sans-serif;
+  font-family: system-ui, sans-serif;
 }
 .leaflet-popup-tip {
-  background: #141414 !important;
+  background: #141b21 !important;
   border: 1px solid #2a2a2a;
   box-shadow: none !important;
 }
-.leaflet-popup-content {
-  margin: 12px 14px;
+.leaflet-popup-content-wrapper .leaflet-popup-content {
+  margin: 15px 25px 15px 15px;
   font-size: 13px;
   line-height: 1.5;
 }
@@ -67,7 +67,7 @@ body {
   color: #3b82f6;
 }
 .leaflet-popup-close-button {
-  color: #666 !important;
+  color: #afbdc7 !important;
   font-size: 18px !important;
   top: 6px !important;
   right: 8px !important;
@@ -76,20 +76,36 @@ body {
   color: #e5e5e5 !important;
 }
 
-/* Incident map markers */
+/* Keep the hit target large while showing a precise point on the street. */
 .incident-marker {
-  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.6));
+  display: grid !important;
+  place-items: center;
+  filter: drop-shadow(0 0 1px #091119) drop-shadow(0 1px 1px #091119);
 }
-.incident-marker-active {
-  animation: incident-pulse 2s ease-in-out infinite;
+.incident-symbol {
+  display: block;
+  width: 12px;
+  height: 12px;
+  background: #d2dbe0;
 }
-.incident-marker-inactive {
-  opacity: 0.55;
+.incident-symbol.medical {
+  width: 14px;
+  height: 14px;
+  background: #99c9e8;
+  clip-path: polygon(36% 0,64% 0,64% 36%,100% 36%,100% 64%,64% 64%,64% 100%,36% 100%,36% 64%,0 64%,0 36%,36% 36%);
 }
-@keyframes incident-pulse {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.1); }
+.incident-symbol.fire {
+  background: #f3bb74;
+  width: 15px;
+  height: 14px;
+  clip-path: polygon(50% 0,100% 100%,0 100%);
 }
+.incident-symbol.priority {
+  background: #ff8578;
+  transform: rotate(45deg);
+}
+.incident-marker.ended .incident-symbol { opacity: 0.65; scale: 0.7; }
+.incident-marker:is(:hover, :focus-visible) { outline: 1px solid #e1ebf1; }
 
 /* Incident popup styles */
 .incident-popup-type {
@@ -162,12 +178,12 @@ body {
 }
 .incident-recording-link {
   display: inline-block;
-  padding: 3px 10px;
+  padding: 7px 10px;
   margin: 2px 4px 2px 0;
   background: rgba(59, 130, 246, 0.15);
   border: 1px solid rgba(59, 130, 246, 0.3);
   border-radius: 4px;
-  color: #60a5fa !important;
+  color: #aad2ff !important;
   font-size: 11px;
   font-weight: 500;
   text-decoration: none !important;
@@ -181,7 +197,7 @@ body {
 }
 .zone-tune-link {
   display: inline-block;
-  padding: 3px 10px;
+  padding: 7px 10px;
   margin: 2px 4px 2px 0;
   background: rgba(20, 184, 166, 0.15);
   border: 1px solid rgba(20, 184, 166, 0.3);

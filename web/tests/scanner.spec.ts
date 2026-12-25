@@ -108,7 +108,14 @@ async function openScanner(page: Page, blocked = false, preload = false) {
     };
     else if (u.pathname === '/sdp') json = { type: 'answer', sdp: '' };
     else if (u.pathname === '/ice-servers') json = { iceServers: [{ urls: ['turn:example.invalid'] }] };
-    else if (u.pathname.includes('/layers/')) json = { departments: {} };
+    else if (u.pathname.includes('/layers/')) json = {
+      departments: { north: { name: 'North district', zones: [{
+        name: 'Lake sector', tgids: [205],
+        geometry: { type: 'Polygon', coordinates: [[
+          [-122.39, 47.6], [-122.31, 47.6], [-122.31, 47.66], [-122.39, 47.66], [-122.39, 47.6],
+        ]] },
+      }] } },
+    };
     else if (u.pathname.startsWith('/systems/'))
       json = [
         {
@@ -1009,4 +1016,39 @@ test('bulk activity cannot overwrite newer channel and radio updates on the tuni
   await expect(page.locator('.deck h1')).toHaveText('SPD North');
   await send(0);
   await expect(badge).toHaveCount(0);
+});
+
+test('map layers, tune links and incident details work while listening', async ({ page }) => {
+  await openScanner(page);
+  await page.getByRole('button', { name: 'Fire map', exact: true }).tap();
+  const zone = page.locator('.leaflet-overlay-pane path').first();
+  await zone.tap();
+  await expect(page.locator('.zone-tune-link')).toHaveText('Dispatch North');
+  await page.locator('.leaflet-popup-close-button').tap();
+  await expect(page.locator('.leaflet-popup')).toHaveCount(0);
+  const incident = {
+    datetime: new Date().toISOString(), type: 'Medic', address: 'First St', units: ['E1'],
+    latitude: 47.63, longitude: -122.35,
+  };
+  await event(page, { type: 'incidents_updated', incidents: [
+    { ...incident, incident_id: '1', active: true },
+    { ...incident, incident_id: '2', active: false, longitude: -122.32 },
+  ] });
+  const markers = page.locator('.incident-marker');
+  await expect(markers).toHaveCount(1);
+  await markers.first().tap();
+  await expect(page.locator('.incident-popup')).toContainText('First St');
+  await page.locator('.leaflet-popup-close-button').tap();
+  await page.getByLabel('Map layers').tap();
+  await page.getByLabel('Ended incidents').check();
+  await expect(markers).toHaveCount(2);
+  await page.getByLabel('Radio zones').uncheck();
+  await expect(zone).toHaveCount(0);
+  await page.getByLabel('Radio zones').check();
+  await expect(zone).toBeAttached();
+  await page.keyboard.press('Escape');
+  await expect(page.getByLabel('Ended incidents')).toBeHidden();
+  await page.getByRole('button', { name: 'Zoom in' }).tap();
+  await page.getByRole('button', { name: 'Recenter map' }).tap();
+  expect(await output(page)).toEqual(['live']);
 });
