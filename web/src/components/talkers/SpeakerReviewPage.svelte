@@ -202,7 +202,7 @@
             </div>
           {:else if statusFilter === 'pending'}
             <!-- One at a time for pending -->
-            {@const current = proposals[currentIndex]}
+            {const current = $derived(proposals[currentIndex])}
             {#if current}
               <div class="text-xs text-text-muted mb-2 text-right">
                 {currentIndex + 1} of {proposals.length}

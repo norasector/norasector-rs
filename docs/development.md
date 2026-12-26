@@ -20,6 +20,8 @@ Uploads are multipart requests to `POST /recordings` containing JSON metadata an
 
 ## Web and native Rust
 
+Use Rust 1.95 or newer for the scanner with the checked-in lockfile.
+
 For normal UI work run `./setup`, then `cd web && npm ci && npm run dev`. Vite proxies the API and media paths to 127.0.0.1 port 8090. Use a current Node 22+ release. For standalone native development, start only the data services. The commands below assume default ports are free and use a separate project.
 
 ```sh

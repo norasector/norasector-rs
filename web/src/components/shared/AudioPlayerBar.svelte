@@ -6,7 +6,6 @@
 
   interface Props {
     src?: string;
-    autoplay?: boolean;
     playing?: boolean;
     currentTime?: number;
     duration?: number;
@@ -18,7 +17,6 @@
 
   let {
     src,
-    autoplay = false,
     playing: staticPlaying,
     currentTime: staticCurrentTime,
     duration: staticDuration,
@@ -121,7 +119,6 @@
 {#if isLive}
   <audio
     {src}
-    {autoplay}
     bind:this={audioEl}
     onended={() => { currentTime = duration; onended?.(); }}
     onplay={() => { isPlaying = true; startRaf(); onplay?.(); }}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { speakerLabel } from '../../lib/site';
   import { getAliasName } from '../../lib/state/talkers.svelte';
   import type { Recording } from '../../lib/api/types';
   import MicrophoneIcon from '../shared/icons/MicrophoneIcon.svelte';
@@ -51,14 +52,14 @@
 </script>
 
 {#if sources.length}
-  <div bind:this={strip} class="speakers" class:live={!!live}>
+  <div bind:this={strip} class={['speakers', { live: !!live }]}>
     {#each sources as src (src)}
-      {@const alias = turns.find((s) => s.src === src && s.tag)?.tag || getAliasName(system, src)}
-      {@const name = alias === 'Dispatch' && channel?.startsWith('SPD ') ? channel.slice(4) + ' Dispatch' : alias}
-      {@const emergency = turns.some((s) => s.src === src && s.emergency)}
+      {const alias = $derived(turns.find((s) => s.src === src && s.tag)?.tag || getAliasName(system, src))}
+      {const name = $derived(speakerLabel(alias, channel))}
+      {const emergency = $derived(turns.some((s) => s.src === src && s.emergency))}
       <button
         data-radio={src}
-        class:emergency
+        class={{ emergency }}
         aria-current={current === src ? 'true' : undefined}
         aria-label="Filter recordings by speaker {name || '#' + src}{emergency ? ' (emergency)' : ''}"
         onclick={() => onfilter(src)}

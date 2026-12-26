@@ -20,7 +20,7 @@ class SiteTests(unittest.TestCase):
         self.site = self.root / "site"
         self.site.mkdir()
         self.local = self.root / "local"
-        for file in ["setup", "site/START_HERE.md", "tools/region.py", ".gitignore"]:
+        for file in ["setup", "tools/region.py", ".gitignore"]:
             (self.root / file).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / file, self.root / file)
         shutil.copytree(ROOT / "examples/river", self.root / "examples/river")
@@ -32,6 +32,7 @@ class SiteTests(unittest.TestCase):
                               capture_output=True, env={"PATH": ""}, text=True)
 
     def test_private_starter(self):
+        self.site.rmdir()  # A fresh clone has no site directory.
         self.assertEqual(self.init().returncode, 0)
         self.assertFalse(self.local.exists())
         for name in ("project.json", "channels.csv", "beats.geojson", "turbine/radio.yaml", "turbine/hackrf.yaml"):
@@ -39,11 +40,28 @@ class SiteTests(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
         visible = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "site"],
                                           cwd=self.root, text=True)
-        self.assertEqual(visible.strip(), "site/START_HERE.md")
+        self.assertEqual(visible.strip(), "")
         channels = self.site / "channels.csv"
         channels.write_text("mine")
         self.assertNotEqual(self.init().returncode, 0)
         self.assertEqual(channels.read_text(), "mine")
+
+    def test_separate_repository_is_ignored_and_preserved(self):
+        for root in (self.root, self.site):
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        self.assertNotEqual(self.init().returncode, 0)
+        self.assertFalse((self.site / "project.json").exists())
+        (self.site / "private").write_text("own checkout")
+        generated = self.root / "fly" / "web" / "fly.toml"
+        generated.parent.mkdir(parents=True)
+        generated.write_text("own settings")
+        self.local.mkdir()
+        (self.local / "home.env").touch()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", "site", "fly", "local"],
+            cwd=self.root, text=True,
+        )
+        self.assertEqual(status, "")
 
     def test_prebuilt_site(self):
         catalog = self.site / "catalog"

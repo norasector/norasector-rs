@@ -19,3 +19,6 @@
 **/*.pem
 **/*.key
 **/.DS_Store
+
+**/.git
+**/.git/**

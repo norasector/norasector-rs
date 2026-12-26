@@ -5,8 +5,8 @@
 
 <div class="packs" role="group" aria-label="Starter packs">
   {#each channelPresets as pack (pack.name)}
-    {@const chosen = selected.name === pack.name}
-    {@const count = Object.values(pack.tgids).flat().length}
+    {const chosen = $derived(selected.name === pack.name)}
+    {const count = $derived(Object.values(pack.tgids).flat().length)}
     <button aria-pressed={chosen} onclick={() => (selected = pack)}>
       <span class="indicator"></span>
       <span class="copy">

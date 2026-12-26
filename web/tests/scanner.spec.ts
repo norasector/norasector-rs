@@ -293,12 +293,18 @@ test('reconnect and resize preserve replay until Go live', async ({ page }) => {
   expect(await page.locator('.content').evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
 });
 
+test('the base scanner has neutral About content and no donation prompts', async ({ page }) => {
+  await openScanner(page);
+  await expect(page.getByRole('link', { name: /Donate/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await expect(page.getByRole('button', { name: /Support NoraSector/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'About', exact: true }).tap();
+  await expect(page.getByRole('link', { name: /Get the source/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Support NoraSector/ })).toHaveCount(0);
+});
+
 test('channel search, pin and history survive a reload without interrupting live audio', async ({ page }) => {
   await openScanner(page);
-  await expect(page.getByRole('link', { name: /Donate/ })).toHaveAttribute(
-    'href',
-    'https://ko-fi.com/norasector',
-  );
   await page.getByRole('button', { name: 'Pin SPD North' }).tap();
   await page.getByRole('button', { name: 'Channels', exact: true }).tap();
   await page.getByRole('searchbox').fill('SPD East');

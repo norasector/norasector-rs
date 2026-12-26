@@ -9,8 +9,7 @@
 </script>
 
 <button
-  class:pinned
-  class:fullHeight
+  class={{ pinned, fullHeight }}
   aria-label="Pin {channelName(channel)} for priority audio"
   aria-pressed={pinned}
   title="{pinned ? 'Unpin' : 'Pin'} {channelName(channel)} for priority audio"

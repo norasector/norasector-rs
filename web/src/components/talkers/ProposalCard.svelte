@@ -131,7 +131,7 @@
       <div class="text-xs text-text-muted py-2">No recordings found</div>
     {:else}
       {#each recordings as rec}
-        {@const diffSecs = ageSecs(clock.now, rec.timestamp)}
+        {const diffSecs = $derived(ageSecs(clock.now, rec.timestamp))}
         <div class="bg-surface rounded-md p-3 border border-border space-y-1.5">
           <div class="flex flex-wrap items-center gap-1.5">
             <Tag color={colorForTimestamp(diffSecs) as any}>

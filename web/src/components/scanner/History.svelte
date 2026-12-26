@@ -128,9 +128,9 @@
   <button class="chip" onclick={() => (speaker = undefined)}>Speaker {speakerName} ×</button>
 {/if}
 {#each shown.slice(0, limit) as r (clipKey(r))}
-  {@const selected = audio.clip?.file_url === r.file_url}
+  {const selected = $derived(audio.clip?.file_url === r.file_url)}
   <div class="entry">
-    <button class="record" class:selected onclick={() => play(r)}>
+    <button class={['record', { selected }]} onclick={() => play(r)}>
       <span class="circle">{selected && audio.status === 'playing' ? 'Ⅱ' : '▶'}</span>
       <span class="body">
         <span class="between"><strong>{channelName(r)}</strong><small>{age(clock.now, r)} ago</small></span>

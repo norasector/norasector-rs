@@ -29,7 +29,7 @@ uses FFmpeg when available and falls back to `/usr/bin/afconvert` on macOS.
 On Linux install the corresponding development packages and FFmpeg. The
 tested host is macOS on Apple Silicon.
 
-From the repository root, run `./setup --init` to copy [the samples](../examples/river/) into [site/](../site/START_HERE.md). Edit the frequencies and device in `site/turbine/radio.yaml` for RTL-SDR or `site/turbine/hackrf.yaml` for HackRF. Run `./setup --receiver` for RTL-SDR or `./setup --receiver site/turbine/hackrf.yaml` for HackRF. This starts the scanner and runs Turbine with `--home`. This overrides UDP and recording destinations and disables external metrics. Keep raw capture and playback paths out of your live configuration.
+From the repository root, run `./setup --init` to copy [the samples](../examples/river/) into [site/](../docs/site.md). Edit the frequencies and device in `site/turbine/radio.yaml` for RTL-SDR or `site/turbine/hackrf.yaml` for HackRF. Run `./setup --receiver` for RTL-SDR or `./setup --receiver site/turbine/hackrf.yaml` for HackRF. This starts the scanner and runs Turbine with `--home`. This overrides UDP and recording destinations and disables external metrics. Keep raw capture and playback paths out of your live configuration.
 The default config path is `turbine.yaml`. On a multi-radio host, set
 `hackrf_serial` to the intended radio's full 32 hexadecimal digits in
 quotes. With no serial the receiver opens the first HackRF. Only one

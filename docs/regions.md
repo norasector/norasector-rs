@@ -1,6 +1,6 @@
 # Build a local radio catalog
 
-Run `./setup --init` once to copy [River County](../examples/river/project.json) into [site/](../site/START_HERE.md). Keep a copy of source files, dates, attributions and field mapping decisions with your site. A project points at files relative to its own directory. You can rebuild the catalog when a dispatch channel or precinct changes.
+Run `./setup --init` once to copy [River County](../examples/river/project.json) into [site/](site.md). Keep a copy of source files, dates, attributions and field mapping decisions with your site. A project points at files relative to its own directory. You can rebuild the catalog when a dispatch channel or precinct changes.
 
 ## 1. Identify the radio system
 

@@ -5,6 +5,7 @@ x-image: &image
     context: .
     dockerfile: Dockerfile
     args:
+      WEB_OVERLAY: ${WEB_OVERLAY:-web}
       VITE_API_KEY: ${READ_KEY:-}
   volumes:
     - ${REGION_DIR:-./config/example}:/app/region:ro

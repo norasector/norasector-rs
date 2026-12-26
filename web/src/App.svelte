@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SiteAbout from './components/SiteAbout.svelte';
+  import { support } from './lib/site';
   import ScannerLayout from './components/layout/ScannerLayout.svelte';
   import Scanner from './components/Scanner.svelte';
   import { mountAudio, listen } from './lib/webrtc/audio.svelte';
@@ -343,57 +345,33 @@
         NoraSector is a web-based scanner for {region.name}. A software-defined radio
         receives transmissions and streams them to your browser over WebRTC.
       </p>
-      <p>
-        The project started in 2020 as a side project using custom SDR software called
-        <a href="https://github.com/norasector/turbine" class="text-orange-400 hover:underline" target="_blank" rel="noopener">Turbine</a>,
-        built for Motorola SmartNet. When King County migrated to P25, the project was shelved — adding
-        P25 support seemed infeasible at the time.
-      </p>
-      <p>
-        In early 2026 the project was revived. P25 support was added as a plugin to
-        <a href="https://github.com/robotastic/trunk-recorder" class="text-orange-400 hover:underline" target="_blank" rel="noopener">trunk-recorder</a>,
-        the web UI was rewritten in Svelte, and the infrastructure moved from Kubernetes on
-        DigitalOcean to Fly.io.
-        <a href="https://www.adamargo.com/blog/claude-the-necromancer/" class="text-orange-400 hover:underline" target="_blank" rel="noopener">Read more about NoraSector's return here</a>.
-      </p>
-      <p class="text-text-muted">
-        Built by <a href="https://www.adamargo.com" class="text-orange-400 hover:underline" target="_blank" rel="noopener">Adam Argo</a>.
-      </p>
-      <button
-        class="text-accent-orange hover:underline"
-        onclick={() => { showAbout = false; showSupport = true; }}
-      >
-        Support NoraSector
-      </button>
+      <SiteAbout />
+      {#if support}
+        <button
+          class="text-accent-orange hover:underline"
+          onclick={() => { showAbout = false; showSupport = true; }}
+        >
+          {support.title}
+        </button>
+      {/if}
     </div>
   </Modal>
 
-  <div class="relative z-[11001]">
-    <Modal bind:open={showSupport} title="Support NoraSector" maxWidth="max-w-md">
-      <div class="text-sm text-text-secondary space-y-4">
-        <p>
-          <strong class="text-text-primary">NoraSector is free to use, but not free to run.</strong>
-        </p>
-        <p>
-          NoraSector operates dedicated radio receivers, ADS-B aircraft tracking, GPU-powered
-          transcription and AI summaries, servers, and cloud infrastructure to make Seattle-area
-          public-safety activity easier to understand.
-        </p>
-        <p>
-          If you find it useful, contributions help cover the hardware, electricity, and hosting
-          that keep it online.
-        </p>
-        <a
-          href="https://ko-fi.com/norasector"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="action"
-        >
-          Support NoraSector on Ko-fi
-        </a>
-      </div>
-    </Modal>
-  </div>
+  {#if support}
+    <div class="relative z-[11001]">
+      <Modal bind:open={showSupport} title={support.title} maxWidth="max-w-md">
+        <div class="text-sm text-text-secondary space-y-4">
+          <p><strong class="text-text-primary">{support.headline}</strong></p>
+          {#each support.paragraphs as paragraph}
+            <p>{paragraph}</p>
+          {/each}
+          <a href={support.url} target="_blank" rel="noopener noreferrer" class="action">
+            {support.label}
+          </a>
+        </div>
+      </Modal>
+    </div>
+  {/if}
 
   <!-- Region picker (from menu) -->
   <RegionPickerModal

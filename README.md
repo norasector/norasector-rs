@@ -16,9 +16,11 @@ Keep the radio and antenna where reception is best. Send the audio to a server y
 
 ## Try the scanner without a radio
 
-Install Docker with Compose v2 and Python 3.10 or newer. Start Docker and run this command from the repository root. On Windows use a WSL2 shell with Docker integration.
+Install Docker with Compose v2 and Python 3.10 or newer. Start Docker. For a fresh checkout, run the following commands. If you already have the source, run `./setup` from its root. On Windows use a WSL2 shell with Docker integration.
 
 ```sh
+git clone https://github.com/norasector/norasector-rs.git
+cd norasector-rs
 ./setup
 ```
 
@@ -41,7 +43,7 @@ brew install rust hackrf librtlsdr opus
 
 ### 2. Add your channels and map
 
-Edit your private [site folder](site/START_HERE.md). Git tracks only the guide in this folder. The starter frequencies and channel numbers are fictional. The initialization step runs offline and leaves an existing site alone.
+Edit your private [site folder](docs/site.md). Git ignores the entire folder. You can also clone a private deployment repository into `site/` instead of running `./setup --init`. The starter frequencies and channel numbers are fictional. The initialization step runs offline and leaves an existing site alone.
 
 | File | What to change |
 | --- | --- |
@@ -99,3 +101,5 @@ Already have a receiver? It can send framed Opus to UDP 8642 and upload calls to
 One Rust process handles the API, audio ingestion and WebRTC on a home installation. The same binary can run those services separately. See [Deploy with Compose or Fly](docs/deployment.md) for storage, custom site settings, TURN and optional workers. Speech transcription requires an external transcriber.
 
 The scanner, web UI, setup tools and examples use the [MIT license](LICENSE). [Turbine](turbine/LICENSE) is a separate GPL-3.0-or-later program. The shared [audio message schema](protocol/opus_frame.proto) retains its [Apache-2.0 license](protocol/LICENSE). See [notices and provenance](NOTICES.md).
+
+Want to help? See [contributing](CONTRIBUTING.md) for local tests, example data and release checks.

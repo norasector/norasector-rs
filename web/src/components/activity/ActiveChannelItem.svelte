@@ -20,7 +20,7 @@
 
 
 <button
-  class:speaking
+  class={{ speaking }}
   disabled={!ontunechannel}
   aria-label="Tune to {channel.name}, {channel.department_name}"
   title="Talkgroup {channel.tgid}"

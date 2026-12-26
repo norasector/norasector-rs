@@ -1,5 +1,4 @@
-/site/*
-!/site/START_HERE.md
+/site/
 /fly/*/fly.toml
 /local/
 target/

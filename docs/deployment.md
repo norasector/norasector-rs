@@ -74,7 +74,7 @@ The default host ports are HTTP 8090, receiver UDP 8642 and browser UDP 8181. Us
 
 ## A private site on top of the base
 
-Keep a separate backup or private repository of `site/`. The only tracked file inside that directory is [START_HERE.md](../site/START_HERE.md). Git ignores your files, the generated Fly configurations and `local/`. Run `./setup --init` to populate an empty site. Setup imports `site/project.json` when available. Without a project, a fresh install prefers `site/catalog/` over the example. An explicit selection persists until you choose another with `--project` or `--region`. `./setup --region config/example` always selects the example.
+Keep a separate backup or private repository of `site/`. The [site guide](site.md) describes the layout. Git ignores the entire directory, the generated Fly configurations and `local/`. To use an existing overlay, clone its private repository directly into the empty `site/` path before running setup. Keep runtime credentials outside both repositories. The scanner never fetches an overlay automatically. Run `./setup --init` to populate an empty site. Setup imports `site/project.json` when available. Without a project, a fresh install prefers `site/catalog/` over the example. An explicit selection persists until you choose another with `--project` or `--region`. `./setup --region config/example` always selects the example.
 
 ```text
 site/
@@ -90,6 +90,29 @@ site/
 Build a site catalog with `python3 tools/region.py site/project.json site/catalog`. For a remote deployment add `CATALOG = "site/catalog"` under `[build.args]` in the Fly configuration. The backend target copies just the selected catalog into the image. For a web or home target, set `WEB_OVERLAY = "site/web"` to copy overrides onto the frontend before Vite builds it. Set `VITE_API_URL` for a separate API origin. Leave it empty for same-origin operation. Optional `VITE_CARTO_KEY` selects the CARTO basemap. `VITE_RECORDING_HOST` and `VITE_PLAYBACK_HOST` redirect unsigned clip downloads to a CORS-enabled host. All Vite settings are public to the browser.
 
 The Docker context allows only the code, example, site catalog and specified frontend files. Keep private keys, raw exports, receiver YAML and deployment credentials outside image inputs. The catalog and browser configuration selected for a build travel to its builder. Anyone who can access the service can read its catalog.
+
+### Customize the listener site
+
+The default UI has no donation prompts. To personalize About, copy `web/src/components/SiteAbout.svelte` to `site/web/src/components/SiteAbout.svelte` and edit the copy. Use the same relative paths to override public icons or `index.html`. Only build overlays you trust. Frontend code runs in every listener’s browser.
+
+To enable the Donate link and support dialog, create `site/web/src/site.json` with an HTTPS link and plain text.
+
+```json
+{
+  "dispatchPrefix": "RPD",
+  "support": {
+    "url": "https://example.org/support",
+    "title": "Support River Radio",
+    "headline": "Help keep the receiver online.",
+    "paragraphs": ["Contributions cover power and hosting."],
+    "label": "Visit our support page"
+  }
+}
+```
+
+The optional `dispatchPrefix` turns a speaker labeled `Dispatch` on `RPD North` into `North Dispatch`. Omit the prefix to display aliases unchanged. Set `support` to `null` to leave contributions disabled.
+
+Run `WEB_OVERLAY=site/web ./setup` to build with those files locally. Set the variable for each rebuild. Plain `./setup` builds the default UI. For Fly use the same build argument described above. The catalog is selected independently.
 
 ## Fly.io
 

@@ -46,13 +46,14 @@
   {#if expanded}
     <div transition:slide={{ duration: 160 }}>
       {#each channels as channel}
-        {@const tuned = isTuned(channel.system_id, channel.tgid)}
-        {@const speaking =
+        {const tuned = $derived(isTuned(channel.system_id, channel.tgid))}
+        {const speaking = $derived(
           activity.isTransmitting &&
           activity.activeChannel.system_id === channel.system_id &&
-          activity.activeChannel.tgid === channel.tgid}
-        {@const lastMs = getLastSeenMs(channel.system_id, channel.tgid, now)}
-        <div class="row" class:speaking>
+          activity.activeChannel.tgid === channel.tgid
+        )}
+        {const lastMs = $derived(getLastSeenMs(channel.system_id, channel.tgid, now))}
+        <div class={['row', { speaking }]}>
           <button
             class="tune"
             aria-pressed={tuned}

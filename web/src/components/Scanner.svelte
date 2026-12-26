@@ -12,6 +12,7 @@
   import Live from './scanner/Live.svelte';
   import History from './scanner/History.svelte';
   import ChannelBrowser from './activity/ChannelBrowser.svelte';
+  import { support } from '../lib/site';
   import Modal from './shared/Modal.svelte';
   import BrandMark from './shared/BrandMark.svelte';
   import ChevronIcon from './shared/icons/ChevronIcon.svelte';
@@ -136,14 +137,16 @@
       <BrandMark />
       NoraSector
     </button>
-    <a class="donate" href="https://ko-fi.com/norasector" target="_blank" rel="noopener noreferrer">
-      ♥ Donate
-    </a>
+    {#if support}
+      <a class="donate" href={support.url} target="_blank" rel="noopener noreferrer">
+        ♥ Donate
+      </a>
+    {/if}
     <button class="chip region" onclick={onregion} aria-label="Change region, {region}">
       <span>{region}</span><ChevronIcon direction="down" class="size-4 shrink-0" />
     </button>
   </header>
-  <div bind:this={content} class="content" class:flush={tab === 'Fire map'}>
+  <div bind:this={content} class={['content', { flush: tab === 'Fire map' }]}>
     {#if tab === 'Live' || tab === 'Recordings'}
       <Live
         compact={tab === 'Recordings'}
@@ -201,7 +204,7 @@
   <nav>
     {#each tabs as item}
       <button
-        class:active={tab === item.name}
+        class={{ active: tab === item.name }}
         aria-current={tab === item.name ? 'page' : undefined}
         onclick={() => {
           if (item.name !== 'Recordings') go(item.name);
@@ -263,14 +266,16 @@
     >
       About
     </button>
-    <button
-      onclick={() => {
-        menu = false;
-        onsupport();
-      }}
-    >
-      Support NoraSector
-    </button>
+    {#if support}
+      <button
+        onclick={() => {
+          menu = false;
+          onsupport();
+        }}
+      >
+        {support.title}
+      </button>
+    {/if}
   </div>
 </Modal>
 

@@ -45,7 +45,7 @@ def keys():
 def init_site():
     """Copy the example once, before any Docker or credential setup."""
     SITE.mkdir(exist_ok=True)
-    if any(p.name not in {"START_HERE.md", ".DS_Store"} for p in SITE.iterdir()):
+    if any(p.name != ".DS_Store" for p in SITE.iterdir()):
         raise ValueError("site/ already contains local files. Edit them in place or see examples/river/")
     (SITE / "turbine").mkdir()
     for name in ("project.json", "channels.csv", "beats.geojson", "radio.yaml", "hackrf.yaml"):

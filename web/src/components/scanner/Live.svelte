@@ -124,17 +124,15 @@
     const observer = new ResizeObserver(align);
     observer.observe(signal);
     window.addEventListener('resize', align);
-    return {
-      destroy() {
-        observer.disconnect();
-        window.removeEventListener('resize', align);
-        dialog.close();
-      },
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', align);
+      dialog.close();
     };
   }
 </script>
 
-<section class="deck" class:compact>
+<section class={['deck', { compact }]}>
   {#if compact}
     <strong class="status">
       <span></span>
@@ -204,7 +202,7 @@
       {/if}
     {/if}
   {/if}
-  <div class="signal" class:recording={!!replay} class:mini={!compact && !!replay}>
+  <div class={['signal', { recording: !!replay, mini: !compact && !!replay }]}>
     <LiveWaveform
       hidden={!!replay}
       ontrace={(visible) => (traceVisible = visible)}
@@ -218,7 +216,7 @@
       <RecordingWaveform />
     {/if}
     {#if needsTap}
-      <dialog use:showPrompt aria-label="Start live audio" oncancel={() => listen(false)}>
+      <dialog {@attach showPrompt} aria-label="Start live audio" oncancel={() => listen(false)}>
         <button class="start-live" onclick={() => listen()}>
           <span><PlayIcon class="size-8" />Tap to listen</span>
         </button>
@@ -233,12 +231,12 @@
   </div>
   {#if failedHistory}<button onclick={onretry}>Couldn't load recordings. Retry</button>{/if}
   {#each ordered as c (id(c))}
-    {@const list = recent(c).slice(0, 5)}
-    {@const speaking = connected && active && id(active) === id(c)}
-    {@const busy = concurrent.includes(c)}
-    {@const radio = speaking ? source : busy ? currentSpeaker(c.system_id, c.tgid) : undefined}
+    {const list = $derived(recent(c).slice(0, 5))}
+    {const speaking = $derived(connected && active && id(active) === id(c))}
+    {const busy = $derived(concurrent.includes(c))}
+    {const radio = $derived(speaking ? source : busy ? currentSpeaker(c.system_id, c.tgid) : undefined)}
     <div class="swipe">
-      <div class="channel" class:speaking class:busy>
+      <div class={['channel', { speaking, busy }]}>
         {#if speaking}<span class="sr-only">On air</span>{/if}
         <button class="title" onclick={() => onhistory(c)}>
           <span>{channelName(c)} ›</span>
@@ -251,10 +249,9 @@
         <PinButton channel={c} fullHeight />
         <div class="times">
           {#each list as r, i (r.file_url)}
-            {@const selected = audio.clip?.file_url === r.file_url}
+            {const selected = $derived(audio.clip?.file_url === r.file_url)}
             <button
-              class="border {colorClasses[colorForTimestamp(ageSecs(clock.now, r.timestamp))]}"
-              class:selected
+              class={['border', colorClasses[colorForTimestamp(ageSecs(clock.now, r.timestamp))], { selected }]}
               aria-label="{channelName(c)} recording {age(clock.now, r)} ago"
               onclick={() => play(r)}
             >

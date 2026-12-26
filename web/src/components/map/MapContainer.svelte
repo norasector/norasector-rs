@@ -556,8 +556,9 @@
   }
 </script>
 
-<div class="radio-map" data-tour="map">
-  <div bind:this={mapEl} class="canvas" class:streets></div>
+<!-- Leaflet manages the canvas classes after mount. -->
+<div class={['radio-map', { streets }]} data-tour="map">
+  <div bind:this={mapEl} class="canvas"></div>
   <MapControls
     bind:zones bind:live bind:ended bind:aircraft {zoom} minZoom={1} maxZoom={19}
     changeZoom={step => map.setZoom(zoom + step, { animate: !reducedMotion })}
