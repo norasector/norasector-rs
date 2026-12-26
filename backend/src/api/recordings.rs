@@ -6,8 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 // All cache entries use the same projection as PostgreSQL history.
-const FIELDS: &str = "system_id,tgid,ts AT TIME ZONE 'UTC' AS timestamp,length_ms,file_url,
-    coalesce(source_ids,'{}') AS source_ids,speakers,transcription,correlation_id";
+// Only literal SQL can surround the projection. Request data stays in binds.
+macro_rules! recording_sql {
+    ($before:literal $(, $after:literal)? $(,)?) => {
+        concat!(
+            $before,
+            "system_id,tgid,ts AT TIME ZONE 'UTC' AS timestamp,length_ms,file_url,
+             coalesce(source_ids,'{}') AS source_ids,speakers,transcription,correlation_id",
+            $($after)?
+        )
+    };
+}
 
 // Decode native columns directly. Avoid building, parsing and then re-encoding
 // a JSONB document for each row in a listener's history.
@@ -50,9 +59,16 @@ async fn channel(
     limit: i32,
     offset: i32,
 ) -> sqlx::Result<Vec<Call>> {
-    sqlx::query_as(&format!(
-        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2 ORDER BY ts DESC LIMIT $3 OFFSET $4"
-    )).bind(sys).bind(tg).bind(limit).bind(offset).fetch_all(db).await
+    sqlx::query_as(recording_sql!(
+        "SELECT ",
+        " FROM recordings WHERE system_id=$1 AND tgid=$2 ORDER BY ts DESC LIMIT $3 OFFSET $4"
+    ))
+    .bind(sys)
+    .bind(tg)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(db)
+    .await
 }
 
 #[derive(Deserialize)]
@@ -120,12 +136,24 @@ pub(super) async fn upload(State(s): State<App>, mut parts: Multipart) -> Result
     );
     let url = s.storage.put(&path, &audio).await?;
     let rev = cache::version(&s, (m.system_id, m.tgid)).await;
-    let saved: Call = sqlx::query_as(&format!("INSERT INTO recordings(system_id,tgid,ts,length_ms,file_url,source_ids,speakers,correlation_id)
+    let saved: Call = sqlx::query_as(recording_sql!(
+        "INSERT INTO recordings(system_id,tgid,ts,length_ms,file_url,source_ids,speakers,correlation_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(system_id,tgid,ts) DO UPDATE SET
         length_ms=excluded.length_ms,file_url=excluded.file_url,source_ids=excluded.source_ids,
-        speakers=coalesce(excluded.speakers,recordings.speakers),correlation_id=coalesce(excluded.correlation_id,recordings.correlation_id) RETURNING {FIELDS}"))
-        .bind(m.system_id).bind(m.tgid).bind(m.timestamp.naive_utc()).bind(m.length_ms).bind(url).bind(sources)
-        .bind((!speakers.is_empty()).then_some(Value::Array(speakers))).bind(id).fetch_one(&s.db).await?;
+        speakers=coalesce(excluded.speakers,recordings.speakers),
+        correlation_id=coalesce(excluded.correlation_id,recordings.correlation_id)
+        RETURNING "
+    ))
+    .bind(m.system_id)
+    .bind(m.tgid)
+    .bind(m.timestamp.naive_utc())
+    .bind(m.length_ms)
+    .bind(url)
+    .bind(sources)
+    .bind((!speakers.is_empty()).then_some(Value::Array(speakers)))
+    .bind(id)
+    .fetch_one(&s.db)
+    .await?;
     broadcast(&s, rev, &saved).await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -157,7 +185,7 @@ pub(super) async fn transcribe(State(s): State<App>, Json(m): Json<Transcript>) 
     // A transcription may beat its recording to the API. Return a retryable
     // response instead of attaching it to an unrelated call on this channel.
     let rev = cache::version(&s, (m.system_id, m.tgid)).await;
-    let saved: Option<Call> = sqlx::query_as(&format!(
+    let saved: Option<Call> = sqlx::query_as(recording_sql!(
         "UPDATE recordings SET transcription=$1 WHERE system_id=$2 AND tgid=$3 AND ts=(
            SELECT ts FROM recordings WHERE system_id=$2 AND tgid=$3 AND (
              correlation_id=$4 OR
@@ -165,9 +193,15 @@ pub(super) async fn transcribe(State(s): State<App>, Json(m): Json<Transcript>) 
               (ts BETWEEN $5::timestamp-interval '5 seconds' AND $5::timestamp+interval '5 seconds'
                OR ($4 IS NULL AND $5 IS NULL))))
            ORDER BY (correlation_id=$4) DESC NULLS LAST, abs(extract(epoch from ts-$5)) ASC, ts DESC LIMIT 1 FOR UPDATE)
-           RETURNING {FIELDS}"))
-        .bind(&m.transcription).bind(m.system_id).bind(m.tgid).bind(id).bind(m.timestamp.map(|v|v.naive_utc()))
-        .fetch_optional(&s.db).await?;
+           RETURNING "
+    ))
+    .bind(&m.transcription)
+    .bind(m.system_id)
+    .bind(m.tgid)
+    .bind(id)
+    .bind(m.timestamp.map(|v| v.naive_utc()))
+    .fetch_optional(&s.db)
+    .await?;
     let saved = saved.ok_or(Error(StatusCode::CONFLICT))?;
     broadcast(&s, rev, &saved).await?;
     let msg = json!({"system_id":m.system_id,"tgid":m.tgid,"correlation_id":m.correlation_id.unwrap_or_default(),
@@ -270,9 +304,10 @@ async fn database_pages(
     } else {
         let (systems, tgids): (Vec<_>, Vec<_>) = groups.into_iter().unzip();
         // One bounded backwards index scan per selected channel, in one round trip.
-        sqlx::query_as::<_, Call>(&format!(
+        sqlx::query_as::<_, Call>(recording_sql!(
             "SELECT r.* FROM unnest($1::int[],$2::int[]) x(sys,tg)
-         CROSS JOIN LATERAL (SELECT {FIELDS} FROM recordings WHERE system_id=x.sys AND tgid=x.tg
+         CROSS JOIN LATERAL (SELECT ",
+            " FROM recordings WHERE system_id=x.sys AND tgid=x.tg
             ORDER BY ts DESC LIMIT $3 OFFSET $4) r ORDER BY x.sys,x.tg,r.timestamp DESC"
         ))
         .bind(systems)
@@ -327,9 +362,15 @@ pub(super) async fn recent(
     if !s.keys.full_history(&h) {
         return Ok(Json(cache::recent(&s.bus, sys, &ids, limit).await?));
     }
-    let rows = sqlx::query_as(&format!(
-        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC,tgid LIMIT $3"
-    )).bind(sys).bind(ids).bind(limit).fetch_all(&s.db).await?;
+    let rows = sqlx::query_as(recording_sql!(
+        "SELECT ",
+        " FROM recordings WHERE system_id=$1 AND tgid=ANY($2) ORDER BY ts DESC,tgid LIMIT $3"
+    ))
+    .bind(sys)
+    .bind(ids)
+    .bind(limit)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(rows))
 }
 
@@ -359,8 +400,9 @@ pub(super) async fn archive(
     if !s.keys.admin(&h) && !s.catalog.allowed(q.system_id as u32, q.tgid as u32) {
         return Err(MISSING);
     }
-    let mut rows: Vec<Call> = sqlx::query_as(&format!(
-        "SELECT {FIELDS} FROM recordings WHERE system_id=$1 AND tgid=$2
+    let mut rows: Vec<Call> = sqlx::query_as(recording_sql!(
+        "SELECT ",
+        " FROM recordings WHERE system_id=$1 AND tgid=$2
          AND ts >= coalesce($3::timestamp, '-infinity'::timestamp)
          AND ts < coalesce($4::timestamp, 'infinity'::timestamp)
          ORDER BY ts DESC LIMIT $5"
@@ -406,26 +448,30 @@ pub(super) async fn page(State(s): State<App>, Query(q): Query<Page>) -> Result 
     } else {
         "ts DESC,system_id,tgid"
     };
-    let mut rows = sqlx::query_scalar::<_, Value>(&format!(
-        "SELECT to_jsonb(r) FROM (SELECT {FIELDS} FROM recordings WHERE ts<$1
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(recording_sql!(
+        "SELECT to_jsonb(r) FROM (SELECT ",
+        " FROM recordings WHERE ts<$1
          AND ($2::int IS NULL OR system_id=$2) AND ($3::int IS NULL OR tgid=$3)
          AND ($4::int IS NULL OR length_ms>=$4) AND ($5::int IS NULL OR length_ms<=$5)
          AND ($6::int IS NULL OR source_ids[1]>=$6) AND ($7::int IS NULL OR source_ids[1]<=$7)
          AND (NOT $8 OR cardinality(source_ids)=1) AND (NOT $9 OR transcription<>'')
-         ORDER BY {order} LIMIT $10) r"
-    ))
-    .bind(q.before.unwrap_or_else(Utc::now).naive_utc())
-    .bind(q.system_id)
-    .bind(q.tgid)
-    .bind(q.min_length_ms)
-    .bind(q.max_length_ms)
-    .bind(q.src_id_min)
-    .bind(q.src_id_max)
-    .bind(q.single_src)
-    .bind(q.has_transcription)
-    .bind(limit + 1)
-    .fetch_all(&s.db)
-    .await?;
+         ORDER BY "
+    ));
+    query.push(order).push(" LIMIT $10) r");
+    let mut rows = query
+        .build_query_scalar::<Value>()
+        .bind(q.before.unwrap_or_else(Utc::now).naive_utc())
+        .bind(q.system_id)
+        .bind(q.tgid)
+        .bind(q.min_length_ms)
+        .bind(q.max_length_ms)
+        .bind(q.src_id_min)
+        .bind(q.src_id_max)
+        .bind(q.single_src)
+        .bind(q.has_transcription)
+        .bind(limit + 1)
+        .fetch_all(&s.db)
+        .await?;
     let more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let mut out = json!({"has_more":more});
