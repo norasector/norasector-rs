@@ -4,6 +4,7 @@
   import { channelPresets, generateChannelLink } from '../../lib/utils/channels';
   import StarterPacks from './StarterPacks.svelte';
   import BrandMark from '../shared/BrandMark.svelte';
+  import SiteFeature from '../shared/SiteFeature.svelte';
 
   let { onconnect }: { onconnect: (autoConnect: boolean, tgids: Record<number, number[]>) => void } =
     $props();
@@ -35,6 +36,7 @@
       Start listening
     </button>
     <label><input type="checkbox" bind:checked={autoConnect} /> Connect automatically when I return</label>
+    <SiteFeature placement="launch" />
   </div>
 </main>
 
@@ -97,5 +99,11 @@
     width: 18px;
     height: 18px;
     flex: none;
+  }
+  @media (max-height: 740px) {
+    main { padding-block: 12px; }
+    h1 { margin-top: 12px; }
+    p { margin-bottom: 12px; }
+    .action { margin: 14px 0 2px; }
   }
 </style>

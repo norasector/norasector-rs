@@ -75,4 +75,8 @@
     color: #adadad;
     margin-top: 14px;
   }
+  @media (max-height: 740px) {
+    button { padding-block: 10px; }
+    p { margin-top: 10px; }
+  }
 </style>

@@ -158,7 +158,7 @@ async function openScanner(page: Page, blocked = false, preload = false) {
       return route.request().resourceType() === 'fetch'
         ? route.fulfill({ body: 'test', contentType: 'audio' + u.pathname })
         : undefined; // media response intentionally pending
-    else return route.continue();
+    else return route.fallback();
     await route.fulfill({ json });
   });
   await page.goto('/', { waitUntil: 'domcontentloaded' });
@@ -301,6 +301,25 @@ test('the base scanner has neutral About content and no donation prompts', async
   await page.getByRole('button', { name: 'About', exact: true }).tap();
   await expect(page.getByRole('link', { name: /Get the source/ })).toBeVisible();
   await expect(page.getByRole('button', { name: /Support NoraSector/ })).toHaveCount(0);
+});
+
+test('a site article opens from the menu without appearing on Live or interrupting audio', async ({ page, context }) => {
+  const feature = { title: 'Our scanner story', url: 'https://example.org/story' };
+  // Provide a site overlay to the Vite dev server without a private checkout.
+  await page.route('**/src/site.json*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: `export default ${JSON.stringify({ feature, support: null, dispatchPrefix: '' })};`,
+  }));
+  await context.route(feature.url, route => route.fulfill({ contentType: 'text/html', body: '<title>Story</title>' }));
+  await openScanner(page);
+  const story = page.getByRole('link', { name: /Our scanner story/ });
+  await expect(story).toHaveCount(0);
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await expect(story).toHaveAttribute('href', feature.url);
+  const [post] = await Promise.all([page.waitForEvent('popup'), story.tap()]);
+  await expect(post).toHaveURL(feature.url);
+  await post.close();
+  expect(await output(page)).toEqual(['live']);
 });
 
 test('channel search, pin and history survive a reload without interrupting live audio', async ({ page }) => {

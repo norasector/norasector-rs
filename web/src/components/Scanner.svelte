@@ -15,6 +15,7 @@
   import { support } from '../lib/site';
   import Modal from './shared/Modal.svelte';
   import BrandMark from './shared/BrandMark.svelte';
+  import SiteFeature from './shared/SiteFeature.svelte';
   import ChevronIcon from './shared/icons/ChevronIcon.svelte';
   import Antenna from './shared/icons/AntennaIcon.svelte';
   import Clock from './shared/icons/ClockIcon.svelte';
@@ -220,6 +221,7 @@
 <Modal bind:open={menu} title="NoraSector">
   <div class="menu">
     <small>{activity.totalListeners} listening</small>
+    <SiteFeature placement="menu" />
     <label class="flex items-center gap-3 py-3">
       <input
         type="checkbox"

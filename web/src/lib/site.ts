@@ -8,14 +8,21 @@ interface Support {
   label: string;
 }
 
-function readSupport(config: Support | null): Support | null {
+interface Feature {
+  url: string;
+  title: string;
+}
+
+function httpsLink<T extends { url: string }>(config?: T | null): T | null {
   if (!config || !URL.canParse(config.url) || new URL(config.url).protocol !== 'https:') {
     return null;
   }
   return config;
 }
 
-export const support = readSupport(site.support);
+export const support = httpsLink<Support>(site.support);
+const story = httpsLink<Feature>(site.feature);
+export const feature = story?.title?.trim() ? story : null;
 
 export function speakerLabel(alias?: string, channel?: string): string | undefined {
   const prefix = site.dispatchPrefix;

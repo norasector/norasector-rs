@@ -95,11 +95,15 @@ The Docker context allows only the code, example, site catalog and specified fro
 
 The default UI has no donation prompts. To personalize About, copy `web/src/components/SiteAbout.svelte` to `site/web/src/components/SiteAbout.svelte` and edit the copy. Use the same relative paths to override public icons or `index.html`. Only build overlays you trust. Frontend code runs in every listener’s browser.
 
-To enable the Donate link and support dialog, create `site/web/src/site.json` with an HTTPS link and plain text.
+Use `site/web/src/site.json` to feature an article or enable the Donate link and support dialog. Use HTTPS links and plain text.
 
 ```json
 {
   "dispatchPrefix": "RPD",
+  "feature": {
+    "title": "How the scanner works",
+    "url": "https://example.org/blog/receiver"
+  },
   "support": {
     "url": "https://example.org/support",
     "title": "Support River Radio",
@@ -109,6 +113,8 @@ To enable the Donate link and support dialog, create `site/web/src/site.json` wi
   }
 }
 ```
+
+The featured article opens in a new tab from the welcome screen and the NoraSector menu. Omit `feature` or set it to `null` to remove it.
 
 The optional `dispatchPrefix` turns a speaker labeled `Dispatch` on `RPD North` into `North Dispatch`. Omit the prefix to display aliases unchanged. Set `support` to `null` to leave contributions disabled.
 
