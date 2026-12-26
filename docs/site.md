@@ -7,8 +7,8 @@ From the repository root, run `./setup --init` to copy the [fictional starter fi
 | `project.json` | Region, map center, system IDs, starter packs and dispatch assignments |
 | `channels.csv` | Talkgroups from your own export or a spreadsheet |
 | `beats.geojson` | Optional precinct boundaries in WGS84 |
-| `turbine/radio.yaml` | RTL-SDR setup for `./setup --receiver` |
-| `turbine/hackrf.yaml` | HackRF setup for `./setup --receiver site/turbine/hackrf.yaml` |
+| `turbine/hackrf.yaml` | Recommended HackRF setup for `./setup --receiver site/turbine/hackrf.yaml` |
+| `turbine/radio.yaml` | Experimental RTL-SDR setup for `./setup --receiver` |
 | `catalog/` | Optional prebuilt catalog for deployment |
 | `web/` and `fly/` | Optional branding and Fly service settings |
 

@@ -1,9 +1,13 @@
 # Turbine in Rust
 
-Turbine receives clear P25 Phase I and Phase II group calls on CQPSK
-simulcast systems. It follows the broadcast band plan and can receive
-several voice carriers within one SDR capture. The receiver, modem, error
-correction, and IMBE and AMBE-2250 decoders are written in Rust.
+Turbine uses **one wideband SDR per process** to receive simultaneous
+unencrypted P25 Phase I and II group calls on CQPSK simulcast systems.
+It follows call assignments on the control channel and decodes the voice
+carriers from the same continuous I/Q stream.
+
+**HackRF is the recommended receiver.** We’ve [tested it on air](PERFORMANCE.md#live-check).
+The RTL-SDR input is experimental. The tests load its configuration, but
+we haven’t verified live P25 reception with an RTL-SDR.
 
 This copy is based on Rust Turbine revision `17ea22ec458c7a4a24b02ce8fd30f0742fc4d9c5` with NoraSector home integration. See [LICENSE](LICENSE).
 
@@ -11,9 +15,44 @@ This port follows [Go Turbine at 0695486](https://github.com/norasector/turbine/
 [Receiver replay results](PERFORMANCE.md) include a comparison of the Opus
 payloads and talkgroup metadata.
 
+## Planning one capture
+
+Look up the primary control, alternate control and voice frequencies for
+one site. Subtract the lowest frequency from the highest and leave room
+at both edges. Choose a center frequency and sample rate that cover that
+span. If you set a narrower analog filter, the signals must fit inside
+that filter too.
+
+For example, a site using **851.25 to 854.25 MHz** spans 3 MHz. The
+[HackRF example](../examples/river/hackrf.yaml) centers on 852 MHz and
+uses a 6 MHz filter at 12 MS/s. Its nominal filter range is 849 to
+855 MHz. Turbine’s 2 MS/s limit for the [RTL-SDR input](../examples/river/radio.yaml)
+can’t cover that whole site, even if the control channel comes in clearly.
+
+List only control frequencies in `control_freqs`. Turbine learns the
+voice frequencies as calls are assigned. It skips assignments outside
+the capture instead of retuning away from other active calls. To cover
+separate bands, run a second Turbine process with its own radio and YAML.
+Both can send audio to the same NoraSector ingester.
+
 ## Build and run
 
-On macOS with Homebrew, install Rust and the native drivers and codecs.
+For a home scanner, follow the [Mac mini quick start](../README.md#run-it-all-on-your-mac-mini).
+From the repository root, `./setup --init` copies the [examples](../examples/river/)
+into [site/](../docs/site.md). Edit the receiver file for your site before starting it.
+
+| Radio | Command from the repository root |
+| --- | --- |
+| HackRF (recommended) | `./setup --receiver site/turbine/hackrf.yaml` |
+| RTL-SDR (experimental) | `./setup --receiver site/turbine/radio.yaml` or `./setup --receiver` |
+
+These commands start the scanner and run Turbine with `--home`, which
+overrides UDP and recording destinations and disables external metrics.
+Keep raw capture and playback paths out of your live configuration.
+
+To build and test Turbine on its own, run the following from `turbine/`
+on macOS with Homebrew. The last command opens the HackRF using your
+edited configuration and its configured destinations.
 
 ```sh
 brew install rust hackrf librtlsdr opus
@@ -23,13 +62,12 @@ hackrf_info
 ./target/release/turbine -config ../site/turbine/hackrf.yaml -debug
 ```
 
-The build uses Cargo and the system libraries for HackRF, RTL-SDR, Opus
-and curl. The tests use loopback sockets and a recording encoder. Recording
-uses FFmpeg when available and falls back to `/usr/bin/afconvert` on macOS.
-On Linux install the corresponding development packages and FFmpeg. The
-tested host is macOS on Apple Silicon.
+The build links both SDR libraries, Opus and curl. The tests use loopback
+sockets and a recording encoder. Recording uses FFmpeg when available
+and falls back to `/usr/bin/afconvert` on macOS. On Linux install the
+corresponding development packages and FFmpeg. The tested host is macOS
+on Apple Silicon.
 
-From the repository root, run `./setup --init` to copy [the samples](../examples/river/) into [site/](../docs/site.md). Edit the frequencies and device in `site/turbine/radio.yaml` for RTL-SDR or `site/turbine/hackrf.yaml` for HackRF. Run `./setup --receiver` for RTL-SDR or `./setup --receiver site/turbine/hackrf.yaml` for HackRF. This starts the scanner and runs Turbine with `--home`. This overrides UDP and recording destinations and disables external metrics. Keep raw capture and playback paths out of your live configuration.
 The default config path is `turbine.yaml`. On a multi-radio host, set
 `hackrf_serial` to the intended radio's full 32 hexadecimal digits in
 quotes. With no serial the receiver opens the first HackRF. Only one
@@ -43,8 +81,9 @@ error so a supervisor can restart the receiver.
 
 ## Configuration
 
-Go P25 YAML files can be used directly. Frequencies and sample rates are
-in Hz. Keep control channels at least 25 kHz inside each capture edge.
+Go P25 YAML files can be used directly. Use Hz for frequencies and
+samples per second for sample rates. Keep control channels at least
+25 kHz inside each capture edge.
 
 | Setting | Behavior |
 | --- | --- |
@@ -155,6 +194,26 @@ five seconds with backoff up to five minutes. Use a dedicated spool for
 each receiver and destination. Pending recordings have no size or age
 limit. Monitor disk space, and keep the spool outside cleanup trees.
 
+## Adding an SDR
+
+With a current frontier coding model, an agent should be able to add
+another SDR fairly easily if the device already has a documented driver
+that streams I/Q samples. The P25 decoder, audio transport and browser
+all use the same downstream path regardless of the radio.
+
+1. Register the device and validate its settings and sample rates in
+   [`src/config.rs`](src/config.rs).
+2. Add a branch to `input::run` in [`src/input.rs`](src/input.rs). Use
+   `rtl` as a starting point for a blocking reader or `hackrf` for callbacks.
+   Send complete, interleaved signed 8-bit I/Q pairs to `consume` at the
+   configured sample rate. Respect `STOP` and release the device on exit.
+3. Document any new driver dependencies, update the [Dockerfile](Dockerfile)
+   as needed and add a sample configuration and tests.
+
+Run `make test` in `turbine/`. Then verify control lock, simultaneous
+voice calls and clean shutdown on the actual radio before calling it
+field-tested.
+
 ## Threading and architecture
 
 On little-endian ARM64 with NEON the P25 mixer reuses short oscillator
@@ -199,7 +258,6 @@ let scrambled noise through. No encrypted voice is decrypted.
 SmartNet, the legacy SmartNet visualization server and C4FM are outside
 this port. P25 uses fixed on-air rates. Legacy YAML fields such as
 `symbol_rate` and `voice_bandwidth` are accepted for compatibility.
-Physical RTL-SDR reception has not been validated on the test Mac.
 
 `make test` runs formatting checks, Clippy and the test suite. The tests
 cover damaged signaling, adjacent clear and encrypted slots, OP25 sample
@@ -214,3 +272,13 @@ GPL-3.0-or-later. See [LICENSE](LICENSE). This implementation and its
 test vectors derive from Go Turbine, OP25, trunk-recorder and mbelib.
 The vocoder [tables](src/p25/vocoder/tables.rs) retain the OP25 and
 mbelib notices. Phase II burst tables credit Max H. Parke and OP25.
+
+## Patent notice
+
+Turbine includes digital voice decoders derived from OP25 and mbelib.
+Some decoding methods may be covered by third-party patents in certain
+jurisdictions.
+
+Turbine is distributed under [GPL-3.0-or-later](LICENSE). No additional
+patent license is implied. Check whether your intended use requires
+separate permission or licensing in your jurisdiction.

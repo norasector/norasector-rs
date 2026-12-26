@@ -1,4 +1,6 @@
 # Fictional P25 example. Replace the frequencies with your site's values in Hz.
+# Recommended single-radio setup. Keep control and voice frequencies within
+# the 6 MHz filter around center_freq, even though this samples at 12 MS/s.
 device: hackrf
 sample_rate: 12000000
 center_freq: 852000000

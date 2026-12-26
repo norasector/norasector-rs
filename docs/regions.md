@@ -10,7 +10,7 @@ Set the region name, initial Leaflet center in **latitude, longitude** order and
 
 ## 2. Create the channel list
 
-Export a talkgroup CSV for the chosen trunked system from [RadioReference](https://www.radioreference.com/) using your own access, or create UTF-8 CSV in a spreadsheet. A frequency or site list serves a different purpose and belongs in your radio YAML. Normalize the column names to match the [sample CSV](../examples/river/channels.csv). Headers are case-insensitive.
+Export a talkgroup CSV for the chosen trunked system from [RadioReference](https://www.radioreference.com/) using your own access, or create UTF-8 CSV in a spreadsheet. Use the site frequency list to [plan the receiver bandwidth](../turbine/README.md#planning-one-capture). Put only control frequencies in `control_freqs`. Turbine learns each call’s voice frequency from the control channel. Normalize the column names to match the [sample CSV](../examples/river/channels.csv). Headers are case-insensitive.
 
 ```csv
 Decimal,Alpha Tag,Mode,Description,Tag,Category

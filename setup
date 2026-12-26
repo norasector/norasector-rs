@@ -53,6 +53,8 @@ def init_site():
         with (dest / name).open("xb") as out:
             out.write((ROOT / "examples" / "river" / name).read_bytes())
     print("Created site/ with fictional River County settings. Edit the files, then run ./setup.")
+    print("For a HackRF, edit site/turbine/hackrf.yaml and run ./setup --receiver site/turbine/hackrf.yaml.")
+    print("The RTL-SDR example in site/turbine/radio.yaml is experimental.")
 
 
 def select_region(args, config):
@@ -91,7 +93,8 @@ def main():
     source.add_argument("--region", type=Path, help="Use an existing catalog directory")
     source.add_argument("--init", action="store_true", help="Copy starter files into an empty site/ and exit")
     parser.add_argument("--receiver", type=Path, nargs="?", const=SITE / "turbine" / "radio.yaml",
-                        help="Run Turbine with an optional YAML path (default site/turbine/radio.yaml)")
+                        help="Run one SDR per Turbine process. For HackRF use site/turbine/hackrf.yaml. "
+                             "Without a path, use site/turbine/radio.yaml (experimental RTL-SDR example).")
     parser.add_argument("--usb-device", type=Path, help="Linux only, run the receiver in Docker with this USB device")
     parser.add_argument("--stop", action="store_true", help="Stop the home stack without deleting data")
     parser.add_argument("--check", action="store_true", help="Validate the region without starting services")

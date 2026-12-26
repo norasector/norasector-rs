@@ -1,4 +1,6 @@
 # Fictional P25 example. Replace these frequencies with your site's values in Hz.
+# Experimental RTL-SDR input. Live P25 reception has not been verified.
+# Turbine caps this input at 2 MS/s. Check the full site frequency span.
 device: rtlsdr
 rtlsdr_device_index: 0
 sample_rate: 2000000

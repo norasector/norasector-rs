@@ -2,13 +2,13 @@
 
 **Capture it all. Listen your way.**
 
-NoraSector captures simultaneous, unencrypted P25 calls across the slice of spectrum your radio covers. It keeps each talkgroup separate, so everyone gets their own scanner in a browser.
+NoraSector is designed around **one wideband software-defined radio (SDR), such as a HackRF**. [Turbine](turbine/README.md) captures a continuous slice of spectrum and decodes multiple unencrypted P25 calls at once. Each listener chooses which talkgroups to hear in their browser without retuning the radio.
 
 Say fire dispatch and the north precinct start talking at the same time. You follow the fire call. Your neighbor hears the precinct. With recording enabled, either of you can go back and hear the other call, even if you weren’t tuned to that channel.
 
 **[Run it all on your Mac mini](#run-it-all-on-your-mac-mini)**
 
-Plug in an antenna and a supported software-defined radio (SDR). Your Mac decodes local P25 radio traffic, runs the web app and stores the recordings. You can listen privately without renting a server or setting up a cloud account.
+Connect an antenna and a HackRF. Your Mac decodes local P25 radio traffic, runs the web app and stores the recordings. You can listen privately without renting a server or setting up a cloud account.
 
 **[Broadcast your radio over the internet](docs/deployment.md#broadcast-your-radio-over-the-internet)**
 
@@ -26,15 +26,26 @@ cd norasector-rs
 
 Open [the scanner](http://127.0.0.1:8090) and select **Start listening**. The first build can take several minutes. A fresh install opens **River County**, a fictional catalog with four channels and two map areas. You can explore the controls and map immediately. The scanner stays silent until you connect a receiver.
 
+## Choosing a radio
+
+**HackRF is the recommended and field-tested receiver.** Turbine follows unencrypted P25 Phase I and II group calls on CQPSK simulcast systems. One Turbine process uses one radio. You can feed the same scanner from additional receivers, each covering a separate frequency range.
+
+Check the frequencies at your local P25 site. For full coverage, the control channels and all the voice frequencies need to fit inside the radio’s usable bandwidth at the same time. If the site assigns a call to a frequency outside that range, Turbine misses it even if you selected the talkgroup.
+
+- **HackRF** — The [starter configuration](examples/river/hackrf.yaml) samples at 12 MS/s with a 6 MHz filter. [Check the fit for your site](turbine/README.md#planning-one-capture) before using these settings.
+- **RTL-SDR (experimental)** — Turbine includes a driver capped at 2 MS/s. We haven’t verified live P25 reception on this hardware. It may suit a site with closely spaced frequencies.
+
+Have another SDR? If it has a working driver that streams I/Q samples, adding support should be straightforward for a coding agent using a current frontier model. See [adding an SDR to Turbine](turbine/README.md#adding-an-sdr).
+
 ## Run it all on your Mac mini
 
-You'll need a HackRF or RTL-SDR, an antenna, and a compatible radio system within range. [Turbine](turbine/README.md), the included receiver, follows unencrypted P25 Phase I and II group calls on CQPSK simulcast systems. Listeners can choose among the channels your radio can receive within its capture bandwidth.
+These steps use one HackRF, an antenna and a compatible P25 site within range.
 
 On macOS, Turbine runs directly on the Mac for USB access. Docker runs the scanner, PostgreSQL and Redis. Live audio and recordings stay on your machine by default. The map downloads background tiles from OpenStreetMap.
 
 ### 1. Set up the receiver
 
-Install Docker with Compose v2 and Python 3.10 or newer if you skipped the demo. From the repository root, use Homebrew to install the receiver dependencies, then copy the starter files.
+Install Docker with Compose v2 and Python 3.10 or newer if you skipped the demo. Install the receiver dependencies and copy the starter files from the repository root. The build links both radio libraries even when you use only one radio.
 
 ```sh
 brew install rust hackrf librtlsdr opus
@@ -47,7 +58,7 @@ Edit your private [site folder](docs/site.md). Git ignores the entire folder. Yo
 
 | File | What to change |
 | --- | --- |
-| `turbine/radio.yaml` or `turbine/hackrf.yaml` | Choose the RTL-SDR or HackRF file. Set its sample rate, center frequency and local site's control frequencies in Hz. |
+| `turbine/hackrf.yaml` | Set the sample rate in samples per second. Enter the center frequency, filter width and site control frequencies in Hz. |
 | `channels.csv` | Enter the talkgroup IDs, names and departments you want to list. |
 | `project.json` | Match the system ID in your receiver file, choose starter channels and set the map center. |
 | `beats.geojson` | Replace the sample boundaries with your own. You can omit `maps` from `project.json` to start without boundaries. |
@@ -61,10 +72,10 @@ You can enter the channels yourself or import a CSV from [RadioReference](https:
 Connect the radio, start Docker and run the following command. It builds the scanner, creates local credentials, prepares the database, imports your region and starts Turbine.
 
 ```sh
-./setup --receiver
+./setup --receiver site/turbine/hackrf.yaml
 ```
 
-The command above uses `site/turbine/radio.yaml`. For a HackRF run `./setup --receiver site/turbine/hackrf.yaml` instead.
+For the experimental RTL-SDR input, edit `site/turbine/radio.yaml` and run `./setup --receiver`. Omitting the path always selects that file.
 
 Open [the scanner](http://127.0.0.1:8090), pick a starter pack and select **Start listening**. When a call comes in, the scanner shows which channel you’re hearing.
 
@@ -91,7 +102,7 @@ On Linux, use the [native receiver dependencies](turbine/README.md#build-and-run
 `lsusb` shows the bus and device numbers. To run the receiver in Docker, pass the exact device node. This example uses bus 001 and device 005.
 
 ```sh
-./setup --receiver --usb-device /dev/bus/usb/001/005
+./setup --receiver site/turbine/hackrf.yaml --usb-device /dev/bus/usb/001/005
 ```
 
 Already have a receiver? It can send framed Opus to UDP 8642 and upload calls to `POST /recordings` with `X-Api-Key` set to the recording key. See the [wire format and development guide](docs/development.md).
