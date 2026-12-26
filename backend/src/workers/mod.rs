@@ -10,40 +10,53 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
-pub async fn run(mode: &str, bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
-    let seconds = match mode {
+fn client(mode: &str, catalog: &Catalog) -> Result<Client> {
+    let mut client = Client::builder().timeout(Duration::from_secs(15));
+    match mode {
         "adsb" => {
             ensure!(
                 !catalog.region.aircraft.is_empty(),
                 "configure region.aircraft first"
             );
-            // One shared lookup for all configured aircraft. Stay below the
-            // anonymous 500/day allowance until an operator chooses a plan.
-            number("POLL_INTERVAL", 180u64)?
+            // Never forward the custom X-Api-Key to a redirect target.
+            client = client.redirect(reqwest::redirect::Policy::none());
         }
-        "scraper" => {
-            ensure!(
-                setting("SCRAPER_TYPE", "sfd") == "sfd",
-                "unsupported SCRAPER_TYPE"
-            );
-            number("POLL_INTERVAL", 60)?
-        }
-        "stats" => number("POLL_INTERVAL", 2)?,
-        _ => unreachable!(),
-    };
-    let mut client = Client::builder().timeout(Duration::from_secs(15));
-    if mode == "adsb" {
-        // A custom X-Api-Key header must stay on the configured API origin.
-        client = client.redirect(reqwest::redirect::Policy::none());
+        "scraper" => ensure!(
+            setting("SCRAPER_TYPE", "sfd") == "sfd",
+            "unsupported SCRAPER_TYPE"
+        ),
+        "stats" => (),
+        _ => anyhow::bail!("unknown worker {mode}"),
     }
-    let http = client.build()?;
+    Ok(client.build()?)
+}
+
+async fn poll(
+    mode: &str,
+    http: &Client,
+    bus: &Bus,
+    catalog: &Catalog,
+    delay: &mut Duration,
+) -> Result<()> {
+    match mode {
+        "adsb" => aircraft(http, bus, catalog, delay).await,
+        "scraper" => incidents::poll(http, bus).await,
+        "stats" => stats(http, bus).await,
+        _ => unreachable!(),
+    }
+}
+
+pub async fn run(mode: &str, bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
+    let http = client(mode, &catalog)?;
+    let default = match mode {
+        "adsb" => 180, // 480 requests per day without a feeder key.
+        "scraper" => 60,
+        _ => 2,
+    };
+    let seconds = number("POLL_INTERVAL", default)?;
     loop {
         let mut delay = Duration::from_secs(seconds);
-        let cycle = match mode {
-            "adsb" => aircraft(&http, &bus, &catalog, &mut delay).await,
-            "scraper" => incidents::poll(&http, &bus).await,
-            _ => stats(&http, &bus).await,
-        };
+        let cycle = poll(mode, &http, &bus, &catalog, &mut delay).await;
         if seconds == 0 {
             return cycle;
         }
@@ -52,6 +65,89 @@ pub async fn run(mode: &str, bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
         }
         tokio::time::sleep(delay).await;
     }
+}
+
+// API replicas share one schedule per feed. Reserve enough time for both
+// 15-second SFD requests. A crashed replica leaves only an expiring lease.
+const CLAIM: &str = r#"
+if redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2]) then return 0 end
+return math.max(1, redis.call("PTTL", KEYS[1]))
+"#;
+
+// Start the next interval at completion. A provider's Retry-After must
+// survive a rolling deployment, but a late response cannot change a new lease.
+const RESCHEDULE: &str = r#"
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("EXPIRE", KEYS[1], ARGV[2])
+end
+return 0
+"#;
+
+async fn shared_poll(
+    mode: &str,
+    seconds: u64,
+    http: &Client,
+    bus: &Bus,
+    catalog: &Catalog,
+) -> Result<Duration> {
+    let key = format!("feeds:{mode}:schedule");
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut conn = bus.write.clone();
+    let wait: u64 = redis::cmd("EVAL")
+        .arg(CLAIM)
+        .arg(1)
+        .arg(&key)
+        .arg(&token)
+        .arg(seconds.max(45))
+        .query_async(&mut conn)
+        .await?;
+    if wait != 0 {
+        return Ok(Duration::from_millis(wait).min(Duration::from_secs(seconds)));
+    }
+    let mut delay = Duration::from_secs(seconds);
+    let result = poll(mode, http, bus, catalog, &mut delay).await;
+    let renewed: bool = redis::cmd("EVAL")
+        .arg(RESCHEDULE)
+        .arg(1)
+        .arg(&key)
+        .arg(&token)
+        .arg(delay.as_secs())
+        .query_async(&mut conn)
+        .await?;
+    ensure!(renewed, "feed lease expired");
+    match result {
+        Ok(()) => tracing::info!(mode, "Feed published"),
+        Err(error) => tracing::warn!(%error, mode, retry_seconds=delay.as_secs(), "Poll failed"),
+    }
+    Ok(delay)
+}
+
+pub fn start_feeds(bus: &Bus, catalog: &Arc<Catalog>) -> Result<tokio::task::JoinSet<()>> {
+    let mut jobs = tokio::task::JoinSet::new();
+    for (mode, setting) in [
+        ("adsb", "API_ADSB_INTERVAL"),
+        ("scraper", "API_SFD_INTERVAL"),
+    ] {
+        let seconds = number(setting, 0u64)?;
+        if seconds == 0 {
+            continue;
+        }
+        let http = client(mode, catalog)?;
+        let bus = bus.clone();
+        let catalog = catalog.clone();
+        jobs.spawn(async move {
+            loop {
+                let delay = shared_poll(mode, seconds, &http, &bus, &catalog)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error,mode,"Cannot schedule feed");
+                        Duration::from_secs(5)
+                    });
+                tokio::time::sleep(delay).await;
+            }
+        });
+    }
+    Ok(jobs)
 }
 
 fn retry_delay(header: Option<&str>) -> Duration {

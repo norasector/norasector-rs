@@ -224,9 +224,10 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
     let router = router
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(state.clone());
     let port = number("HTTPPORT", 8090u16)?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let _feeds = crate::workers::start_feeds(&state.bus, &state.catalog)?;
     tracing::info!(port, "HTTP ready");
     axum::serve(listener, router).await?;
     Ok(())

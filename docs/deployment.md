@@ -132,7 +132,7 @@ primary_region = "ord"
   min_machines_running = 1
 ```
 
-`tools/install-site` copies the TOMLs to `fly/<service>/fly.toml`. Edit the originals in `site/fly/` because reinstalling replaces those generated files. Deploy from the repository root with `fly deploy -c fly/api/fly.toml`, the `deploy` skill or `./fly/deploy.sh api web`. The script with no arguments retains the legacy sequence of Redis, API, web, ingester, tuner and ADS-B. Use explicit service names to leave working infrastructure alone.
+`tools/install-site` copies the TOMLs to `fly/<service>/fly.toml`. Edit the originals in `site/fly/` because reinstalling replaces those generated files. Deploy from the repository root with `fly deploy -c fly/api/fly.toml`, the `deploy` skill or `./fly/deploy.sh api web`. With no arguments, it deploys Redis, API, web, ingester and tuner, then the standalone ADS-B worker if its Fly configuration is installed. Use explicit service names to leave working infrastructure alone.
 
 Give the API and tuner the same catalog, and all services the same Redis. Assign UDP 50000 and the dedicated IPv4 to the tuner, UDP 51820 and WireGuard to the ingester, HTTP 8090 to the API and HTTP 80 to nginx. Use a single tuner per public UDP endpoint. An independent preview needs separate Redis, PostgreSQL, application names, recording prefix and receiver destinations. Sharing the live Redis queue can send real listeners to a preview tuner.
 
@@ -184,6 +184,23 @@ curl -H "X-Api-Key: $HISTORY_KEY" \
 Both RFC 3339 timestamps are optional. `since` is inclusive and `before` is exclusive. The result contains `recordings` in descending time order, `has_more` and `next_cursor`. When more calls exist, pass the cursor as the next `before` value, keeping the same channel and `since`. The default page size is 100 and the maximum is 500. Archived audio may expire sooner than its transcript.
 
 ## Optional workers
+
+### Run map feeds inside the API
+
+Use the existing API process to publish aircraft and Seattle Fire updates. In the Fly API configuration, add either or both settings to the existing `[env]` table.
+
+```toml
+API_ADSB_INTERVAL = "180"
+API_SFD_INTERVAL = "60"
+```
+
+These intervals are in seconds. Omit a setting or use zero to disable that feed. This also works in `home` mode when the variables are passed to the scanner container. Aircraft polling requires a configured watchlist. Set `ADSB_API_KEY` on the API service if using a feeder key. Keep an API replica running while you want scheduled updates.
+
+Replicas using the same Redis share one polling schedule per feed. On a provider rate limit, all replicas honor the delay for that feed. A Redis outage pauses these polls. If a replica stops mid-request, another can take over when its reservation expires. Live audio and recordings use their existing paths.
+
+When switching, stop the corresponding standalone worker and remove its deployment configuration from `site/fly/` and `fly/<service>/fly.toml`. Avoid enabling the matching Compose profile at the same time. The standalone modes below remain available for separate deployments.
+
+### Run standalone workers
 
 - `adsb` uses `region.aircraft` keyed by uppercase six-digit ICAO hex codes, with `label` and `type` for each. It polls [adsb.lol](https://www.adsb.lol/docs/open-data/api) once for the whole list and stores expiring positions and trails. The keyless default is 180 seconds (480 calls per day). Positions expire after 60 seconds to avoid showing stale locations between sparse polls. For a feeder key, set `ADSB_API_KEY` and `ADSB_POLL_INTERVAL=15` in the Compose environment (5,760 requests per day). Standalone workers use `POLL_INTERVAL` in seconds. Choose an interval within your provider's quota. On a 429 the worker waits at least the requested `Retry-After` delay. Keep only one poller for a shared feed. A receiver UUID identifies a station and cannot authenticate HTTP requests.
 - The `seattle` profile starts the Seattle Fire incident adapter. The scraper is specific to Seattle.
