@@ -13,4 +13,6 @@ message TaggedOpusFrame {
     google.protobuf.Timestamp ts = 5;
     uint64 frame_number = 6;
     bytes data = 7;
+    // Only the tuner may extend delivery, within its configured audience.
+    bool priority_broadcast = 8;
 }

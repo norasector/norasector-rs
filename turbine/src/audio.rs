@@ -1,7 +1,31 @@
 use std::{f64::consts::PI, sync::LazyLock};
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Priority {
+    #[default]
+    Normal,
+    // PCM offset of the first 20 ms frame of a possible three-beep sequence.
+    Onset(usize),
+    Pending,
+    Start,
+    Live,
+}
+
+// Captured once on the confirmed alert frame, before routing copies.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct BroadcastPatch {
+    pub origin: u32,
+    pub members: Vec<u32>,
+}
+
+#[derive(Clone, Default)]
 pub struct Audio {
     pub system: u32,
     pub group: u32,
+    pub patch_from: Option<u32>,
+    pub emergency: bool,
+    pub priority: Priority,
+    pub broadcast_patch: Option<Box<BroadcastPatch>>,
+    pub tone_ids: [u8; 4],
     pub src: u32,
     pub freq: i64,
     pub samples: Vec<f32>,

@@ -1,8 +1,10 @@
 import type { ActivityItem, ChannelInfo } from '../api/types';
 
 let activityItems = $state<ActivityItem[]>([]);
-type LiveChannel = Partial<ChannelInfo> & { sourceId?: number };
+type LiveChannel = Partial<ChannelInfo> & { sourceId?: number; priorityBroadcast?: boolean; replayId?: string };
+export type Broadcast = { system_id: number; tgid: number; heardAt: number; replayId?: string };
 let activeChannel = $state<LiveChannel>({});
+let lastBroadcast = $state.raw<Broadcast>();
 let tunedTgids = $state<Record<number, number[]>>({});
 let priorityChannel = $state<{ system_id: number; tgid: number }>({ system_id: 0, tgid: 0 });
 let totalListeners = $state(0);
@@ -86,6 +88,7 @@ export function getActivityState() {
       activityItems = v;
     },
     get activeChannel() { return activeChannel; },
+    get lastBroadcast() { return lastBroadcast; },
     set activeChannel(v: LiveChannel) {
       // A tuner stop is definitive. Do not relabel the finished call as
       // concurrent while its final snapshot is still within the window.
@@ -93,6 +96,11 @@ export function getActivityState() {
         const key = `${activeChannel.system_id}:${activeChannel.tgid}`;
         const last = progress[key];
         if (last) progress = { ...progress, [key]: { ...last, at: -Infinity } };
+      }
+      // Remember when the alert was first heard, even if its speaker ID changes.
+      if (v.priorityBroadcast && v.system_id && v.tgid &&
+          (!activeChannel.priorityBroadcast || v.system_id !== activeChannel.system_id || v.tgid !== activeChannel.tgid)) {
+        lastBroadcast = { system_id: v.system_id, tgid: v.tgid, heardAt: Date.now(), replayId: v.replayId };
       }
       activeChannel = v;
     },
@@ -119,7 +127,8 @@ export function hasSeededLastSeen(): boolean {
 
 export function seedLastSeen(entries: ActivityItem[]) {
   observe(entries, false);
-  seeded = entries.length > 0;
+  // An empty response still confirms the activity window. A failed request doesn't.
+  seeded = true;
 }
 
 export function getLastSeenMs(sysId: number, tgid: number, now: number): number | null {

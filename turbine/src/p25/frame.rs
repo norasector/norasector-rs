@@ -67,10 +67,12 @@ pub struct Fdma {
     filter: Resampler,
     group: u32,
     source: u32,
+    emergency: bool,
 }
 impl Fdma {
     pub fn receive(&mut self, dibits: &[u8], g: Grant, rate: usize, out: &mut Vec<Audio>) {
-        if self.group != g.group || g.src != 0 {
+        if self.group != g.group || (g.src != 0 && g.src != self.source) {
+            self.emergency = false;
             self.source = g.src;
         }
         self.group = g.group;
@@ -78,13 +80,14 @@ impl Fdma {
             if !matches!(duid, 5 | 10) {
                 return true;
             }
-            let Some((group, source)) = fec::clear_voice(duid, data) else {
+            let Some((group, source, emergency)) = fec::clear_voice(duid, data) else {
                 debug!("P25 encrypted or unverifiable voice frequency={}", g.freq);
                 return true;
             };
             if group != 0 {
                 self.group = group;
                 self.source = source;
+                self.emergency = emergency;
             }
             let mut pcm = [0.; 1440];
             // Two initial codewords, then six LC fragments and one LSD field.
@@ -112,9 +115,12 @@ impl Fdma {
             out.push(Audio {
                 system: g.system,
                 group: self.group,
+                patch_from: None,
+                emergency: self.emergency || g.emergency.unwrap_or(false),
                 src: if self.source == 0 { g.src } else { self.source },
                 freq: g.freq,
                 samples,
+                ..Default::default()
             });
             true
         });
@@ -167,8 +173,8 @@ mod tests {
             assert_eq!(
                 result,
                 match i {
-                    0 => Some((0x1234, 0xabcdef)),
-                    1 => Some((0, 0)),
+                    0 => Some((0x1234, 0xabcdef, false)),
+                    1 => Some((0, 0, false)),
                     _ => None,
                 }
             );

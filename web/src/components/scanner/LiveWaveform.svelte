@@ -1,12 +1,11 @@
 <script lang="ts">
   import { getMeterContext } from '../../lib/webrtc/audio.svelte';
 
-  let { receiver, channel, hidden, onsignal, ontrace }: {
+  let { receiver, channel, hidden, onsignal }: {
     receiver: RTCRtpReceiver | null;
     channel?: string;
     hidden: boolean;
     onsignal: (present: boolean) => void;
-    ontrace: (visible: boolean) => void;
   } = $props();
   const interval = 90;
   const pcmPoll = interval / 2;
@@ -86,7 +85,6 @@
       while (samples.length && samples[0].x < cutoff) samples.shift();
       if (!frame && now - lastSound >= traceLifetime) {
         samples.length = 0;
-        if (!painting) ontrace(false);
         return;
       }
       dirty = true;
@@ -141,7 +139,6 @@
             curve(x + half, 24 + down);
           }
           trace.setAttribute('d', path);
-          ontrace(path.length > 0);
           dirty = false;
         }
         const shift = `translate(${-offset} 0)`;
@@ -153,7 +150,6 @@
       if (now - lastSound >= traceLifetime) {
         samples.length = 0;
         trace?.setAttribute('d', '');
-        ontrace(false);
       }
       frame = now - lastSound < traceLifetime || markers.length ? requestAnimationFrame(draw) : 0;
     }
@@ -271,7 +267,6 @@
       disposed = true;
       clearTimeout(release);
       onsignal(false);
-      ontrace(false);
       clearTimeout(timer);
       cancelAnimationFrame(frame);
     };

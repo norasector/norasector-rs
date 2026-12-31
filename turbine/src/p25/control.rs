@@ -1,9 +1,9 @@
-use super::{Grant, fec, frame::Framer, modem::Modem};
+use super::{Grant, Modem, fec, frame::Framer};
 use crate::config::Band;
 
 pub struct Control {
     pub freq: i64,
-    modem: Modem,
+    pub(super) modem: Modem,
     frames: Framer,
     pub last_valid: u64,
     pub blocks: Vec<(u16, [u8; 12])>,
@@ -61,18 +61,33 @@ fn opcode(block: [u8; 12]) -> Option<u8> {
         _ => None,
     }
 }
+// Emergency service options are useful even before a band identifier is
+// known, or when the channel is outside the current receiver passband.
+pub fn emergency_group(block: [u8; 12]) -> Option<u32> {
+    if block[2] & 0x80 == 0 {
+        return None;
+    }
+    let start = match opcode(block)? {
+        0 => 5,
+        3 => 8,
+        _ => return None,
+    };
+    let tg = u16::from_be_bytes([block[start], block[start + 1]]);
+    (tg != 0).then_some(tg.into())
+}
 pub fn metric(block: [u8; 12]) -> Option<&'static str> {
     Some(match opcode(block)? {
         0 => "group_grant",
         2 => "grant_update",
         3 => "explicit_grant_update",
-        0x33 => return None,
+        0x33 => "iden_update_tdma",
         0x34 => "iden_update_vu",
         0x3d => "iden_update",
         0x3b => "net_status",
-        0x3c => "rfss_status",
+        0x3a => "rfss_status",
+        0x39 => "secondary_control",
         0x38 => "sys_service",
-        0x3e => "adj_status",
+        0x3c => "adj_status",
         0x28 => "grp_affiliation",
         _ => "unknown",
     })
@@ -82,10 +97,12 @@ impl Plan {
         let Some(op) = opcode(block) else { return };
         let d = &block[2..10];
         let word = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]);
-        let mut publish = |ch: u16, group: u16, src: u32, encrypted: bool| {
+        let mut publish = |ch: u16, group: u16, src: u32, options: Option<u8>| {
             if ch == 0xffff || group == 0 {
                 return;
             }
+            let encrypted = options.is_some_and(|v| v & 0x40 != 0);
+            let emergency = options.map(|v| v & 0x80 != 0);
             let Some(b) = self.bands[(ch >> 12) as usize] else {
                 return;
             };
@@ -96,17 +113,21 @@ impl Plan {
             let slot = usize::from(b.tdma && (ch & 1) != 0);
             let network = if b.tdma { self.network } else { 0 };
             debug!(
-                "group voice channel grant freq={freq} slot={slot} tdma={} encrypted={encrypted} tgid={group} src={src}",
-                b.tdma
+                "group voice channel grant freq={freq} slot={slot} tdma={} encrypted={encrypted} tgid={group} src={src} emergency={} mfid={:#x}",
+                b.tdma,
+                emergency.unwrap_or(false),
+                block[1]
             );
             grants.push(Grant {
                 system,
+                nac,
                 group: group.into(),
                 src,
                 freq,
                 network,
                 slot,
                 encrypted,
+                emergency,
             });
         };
         match op {
@@ -114,13 +135,13 @@ impl Plan {
                 word(1),
                 word(3),
                 u32::from_be_bytes([0, d[5], d[6], d[7]]),
-                d[0] & 64 != 0,
+                Some(d[0]),
             ),
             2 => {
-                publish(word(0), word(2), 0, false);
-                publish(word(4), word(6), 0, false);
+                publish(word(0), word(2), 0, None);
+                publish(word(4), word(6), 0, None);
             }
-            3 => publish(word(2), word(6), 0, d[0] & 64 != 0),
+            3 => publish(word(2), word(6), 0, Some(d[0])),
             0x33 | 0x34 | 0x3d => {
                 let kind = d[0] & 15;
                 if op == 0x33 && (kind == 4 || kind > 5) {

@@ -6,7 +6,8 @@ run_id=$(python3 -c 'import secrets; print(secrets.token_hex(6))')
 export IMAGE_TAG="integration" HTTP_PORT=18090 AUDIO_PORT=18642 ICE_PORT=18181
 export REGION_DIR=./config/example BIND_IP=127.0.0.1 ADVERTISE_IP=127.0.0.1
 export ADMIN_KEY=test-admin RECORDING_KEY=test-recorder POSTGRES_PASSWORD=localdev
-unset READ_KEY CACHE_KEYS HISTORY_KEYS RECENT_RECORDINGS WEB_OVERLAY
+export PRIORITY_DISPATCH='{"42":[101,102]}'
+unset READ_KEY CACHE_KEYS HISTORY_KEYS RECENT_RECORDINGS RECORDING_RETENTION_DAYS WEB_OVERLAY
 export COMPOSE_PROFILES=
 # Exercise IPv4 clients on the same dual-stack socket used by split deployments.
 export ADVERTISE_IPV6=2001:db8::1
@@ -50,9 +51,31 @@ test "$(compose exec -T redis redis-cli HLEN recordings:v2:42:101)" = 3
 compose exec -T redis redis-cli DEL recordings:v2:42:101:order recordings:v2:42:101
 python3 tests/api.py cold
 test "$(compose exec -T redis redis-cli EXISTS recordings:v2:42:101:order)" = 0
+# More than one batch with a shared timestamp, plus a recent transcript.
+# Exercise a separate cache-only channel so database preload cannot repair it.
+retention_sql() {
+    compose exec -T postgres psql -v ON_ERROR_STOP=1 -U norasector -Atq -c "$1"
+}
+retention_sql "INSERT INTO recordings(system_id,tgid,ts,length_ms,file_url,transcription)
+    SELECT 42000, i, (now() AT TIME ZONE 'UTC') - interval '91 days', 1000, '/old', 'expired'
+    FROM generate_series(1,2001) i
+    UNION ALL SELECT 42000, 1, (now() AT TIME ZONE 'UTC') - interval '89 days', 1000, '/new', 'keep'"
+cache=recordings:v2:42001:1
+recent=$(retention_sql "SELECT (extract(epoch FROM max(ts))*1000000)::bigint FROM recordings WHERE system_id=42000")
+compose exec -T redis redis-cli ZADD "$cache:order" 1 1 "$recent" "$recent"
+compose exec -T redis redis-cli HSET "$cache" rev initial 1 old "$recent" new
+export RECORDING_RETENTION_DAYS=90
 # Rebuild from PostgreSQL on API boot, never from a reader request.
 compose up -d --no-build --no-deps --force-recreate scanner
 curl -fsS --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18090/healthz
 test "$(compose exec -T redis redis-cli ZCARD recordings:v2:42:101:order)" = 2
+for attempt in $(seq 1 20); do
+    [ "$(retention_sql 'SELECT count(*) FROM recordings WHERE system_id=42000')" = 1 ] && break
+    sleep 1
+done
+test "$(retention_sql 'SELECT transcription FROM recordings WHERE system_id=42000')" = keep
+test "$(compose exec -T redis redis-cli ZRANGE "$cache:order" 0 -1)" = "$recent"
+test "$(compose exec -T redis redis-cli HLEN "$cache")" = 2
+test "$(compose exec -T redis redis-cli HGET "$cache" "$recent")" = new
 compose stop postgres
 python3 tests/api.py offline

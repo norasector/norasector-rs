@@ -1,23 +1,44 @@
 export interface TuneMessage {
   type: 'tune_tgids';
+  live_replay: true;
+  hold_ms: number;
   tgids: Record<number, number[]>;
   priority?: { system_id: number; tgid: number };
 }
 
+export interface Transmission {
+  system_id: number;
+  tgid: number;
+  id: string;
+  start_ms: number;
+  duration_ms: number;
+  live: boolean;
+}
+
+export interface ReplayState {
+  request: number;
+  calls: Transmission[];
+  playing: (Transmission & { position_ms: number; paused: boolean }) | null;
+}
+
 export interface NowPlayingMessage {
   type: 'now_playing';
+  replay?: ReplayState;
   active_tgid: number;
   active_system_id: number;
   active_source_id: number;
+  priority_broadcast?: boolean;
 }
 
 export interface ActivityMessage {
   type: 'activity';
+  replay?: ReplayState;
   activity: Record<number, Record<number, import('../api/types').ActivityItem>>;
   total_listeners: number;
   active_tgid?: number;
   active_system_id?: number;
   active_source_id?: number;
+  priority_broadcast?: boolean;
 }
 
 export interface ChannelsTunedMessage {

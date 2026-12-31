@@ -1,6 +1,6 @@
 //! Pre-Opus call grouping, encoding and durable NoraSector delivery.
 //! The published .pending manifest uses the original Go field names.
-use crate::{Audio, config::Recording};
+use crate::{Audio, audio::Priority, config::Recording};
 use anyhow::{Context, Result, bail, ensure};
 use curl::easy::{Easy, List};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        mpsc::{self, Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -26,11 +26,19 @@ use uuid::Uuid;
 struct Speaker {
     src: u32,
     pos: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    priority_broadcast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    broadcast_patch: Option<Box<crate::audio::BroadcastPatch>>,
 }
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     system_id: u32,
     tgid: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    patch_sources: Vec<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    emergency: bool,
     timestamp: String,
     length_ms: usize,
     source_ids: Vec<u32>,
@@ -41,16 +49,15 @@ struct Call {
     meta: Metadata,
     freq: i64,
     start: OffsetDateTime,
-    last: Instant,
     pcm: Vec<i16>,
 }
 impl Call {
-    fn new(a: &Audio, rate: usize) -> Self {
-        let start = OffsetDateTime::now_utc()
-            - Duration::from_secs_f64(a.samples.len() as f64 / rate as f64);
+    fn new(a: &Audio, start: OffsetDateTime) -> Self {
         let meta = Metadata {
             system_id: a.system,
             tgid: a.group,
+            patch_sources: vec![],
+            emergency: false,
             timestamp: start.format(&Rfc3339).unwrap(),
             length_ms: 0,
             source_ids: vec![],
@@ -61,24 +68,110 @@ impl Call {
             meta,
             freq: a.freq,
             start,
-            last: Instant::now(),
             pcm: vec![],
         }
     }
-    fn append(&mut self, a: &Audio, rate: usize) {
-        self.last = Instant::now();
+    fn append(&mut self, a: &Audio, samples: &[f32], rate: usize) {
+        self.meta.emergency |= a.emergency;
+        if let Some(group) = a.patch_from
+            && !self.meta.patch_sources.contains(&group)
+        {
+            self.meta.patch_sources.push(group);
+        }
         if self.meta.speakers.last().map(|s| s.src) != Some(a.src) {
             self.meta.speakers.push(Speaker {
                 src: a.src,
                 pos: self.pcm.len() as f64 / rate as f64,
+                priority_broadcast: false,
+                broadcast_patch: None,
             });
             if a.src > 0 && !self.meta.source_ids.contains(&a.src) {
                 self.meta.source_ids.push(a.src);
             }
         }
+        if a.priority == Priority::Start {
+            let speaker = self.meta.speakers.last_mut().unwrap();
+            speaker.priority_broadcast = true;
+            speaker.broadcast_patch.clone_from(&a.broadcast_patch);
+        }
         self.pcm
-            .extend(a.samples.iter().map(|v| (*v * 32768.) as i16));
+            .extend(samples.iter().map(|v| (*v * 32768.) as i16));
         self.meta.length_ms = self.pcm.len() * 1000 / rate;
+    }
+}
+
+// Keep possible alert audio out of the call until the third beep resolves
+// it. This also keeps speaker, patch and emergency metadata on the right side.
+struct Track<'a> {
+    rate: usize,
+    jobs: &'a SyncSender<Call>,
+    last: Instant,
+    call: Option<Call>,
+    pending: Vec<(OffsetDateTime, Arc<Audio>)>,
+}
+impl<'a> Track<'a> {
+    fn new(rate: usize, jobs: &'a SyncSender<Call>) -> Self {
+        Self {
+            rate,
+            jobs,
+            last: Instant::now(),
+            call: None,
+            pending: vec![],
+        }
+    }
+    fn push(&mut self, a: Arc<Audio>, end: OffsetDateTime) -> Result<()> {
+        self.last = Instant::now();
+        let start = end - Duration::from_secs_f64(a.samples.len() as f64 / self.rate as f64);
+        // Confirmation arrives about 1.3 s after the first beep. Only then
+        // close the old call, before writing the held audio to a fresh one.
+        if a.priority == Priority::Start {
+            self.close()?;
+        }
+        if a.priority != Priority::Pending {
+            self.flush_pending()?;
+        }
+        match a.priority {
+            Priority::Onset(offset) => {
+                if offset > 0 {
+                    self.write(&a, &a.samples[..offset], start)?;
+                }
+                let onset = start + Duration::from_secs_f64(offset as f64 / self.rate as f64);
+                self.pending.push((onset, a));
+            }
+            Priority::Pending => self.pending.push((start, a)),
+            _ => self.write(&a, &a.samples, start)?,
+        }
+        Ok(())
+    }
+    fn flush_pending(&mut self) -> Result<()> {
+        for (start, a) in std::mem::take(&mut self.pending) {
+            let offset = match a.priority {
+                Priority::Onset(n) => n,
+                _ => 0,
+            };
+            self.write(&a, &a.samples[offset..], start)?;
+        }
+        Ok(())
+    }
+    fn write(&mut self, a: &Audio, samples: &[f32], start: OffsetDateTime) -> Result<()> {
+        let call = self.call.get_or_insert_with(|| Call::new(a, start));
+        call.append(a, samples, self.rate);
+        if call.meta.length_ms >= 120_000 {
+            self.close()?;
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<()> {
+        if let Some(call) = self.call.take().filter(|c| c.meta.length_ms >= 400) {
+            self.jobs
+                .send(call)
+                .map_err(|_| anyhow::anyhow!("encoding workers stopped"))?;
+        }
+        Ok(())
+    }
+    fn finish(mut self) -> Result<()> {
+        self.flush_pending()?;
+        self.close()
     }
 }
 
@@ -209,23 +302,16 @@ impl Recorder {
                 let done = matches!(item, Err(RecvTimeoutError::Disconnected));
                 if let Ok(a) = item {
                     let key = (a.system, a.group);
-                    let c = active
+                    active
                         .entry(key)
-                        .or_insert_with(|| Call::new(&a, self.rate));
-                    c.append(&a, self.rate);
-                    if c.meta.length_ms >= 120000 {
-                        jobs.send(active.remove(&key).unwrap())
-                            .map_err(|_| anyhow::anyhow!("encoding workers stopped"))?;
-                    }
+                        .or_insert_with(|| Track::new(self.rate, &jobs))
+                        .push(a, OffsetDateTime::now_utc())?;
                 }
                 if done || Instant::now() >= tick {
-                    for (_, call) in
+                    for (_, track) in
                         active.extract_if(|_, c| done || c.last.elapsed() >= Duration::from_secs(2))
                     {
-                        if call.meta.length_ms >= 400 {
-                            jobs.send(call)
-                                .map_err(|_| anyhow::anyhow!("encoding workers stopped"))?;
-                        }
+                        track.finish()?;
                     }
                     tick = Instant::now() + Duration::from_millis(250);
                 }
@@ -233,6 +319,7 @@ impl Recorder {
                     break;
                 }
             }
+            drop(active);
             drop(jobs);
             for worker in workers {
                 ensure!(
@@ -447,13 +534,22 @@ impl Recorder {
 }
 
 fn post(url: &str, kind: &str, key: &str, body: &[u8]) -> Result<()> {
+    post_timeout(url, kind, key, body, Duration::from_secs(60))
+}
+pub(crate) fn post_timeout(
+    url: &str,
+    kind: &str,
+    key: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<()> {
     ensure!(
         url.starts_with("http://") || url.starts_with("https://"),
         "invalid HTTP endpoint"
     );
     let mut req = Easy::new();
     req.url(url)?;
-    req.timeout(Duration::from_secs(60))?;
+    req.timeout(timeout)?;
     let mut headers = List::new();
     headers.append(&format!("Content-Type: {kind}"))?;
     if !key.is_empty() {
@@ -485,13 +581,17 @@ mod tests {
             src,
             freq: 851125000,
             samples: vec![0.; 4800],
+            ..Default::default()
         }
+    }
+    fn append(call: &mut Call, a: &Audio) {
+        call.append(a, &a.samples, 24000);
     }
     #[test]
     fn speaker_timeline() {
-        let mut c = Call::new(&sample(7), 24000);
+        let mut c = Call::new(&sample(7), OffsetDateTime::UNIX_EPOCH);
         for src in [7, 7, 0, 8, 7] {
-            c.append(&sample(src), 24000);
+            append(&mut c, &sample(src));
         }
         assert_eq!(c.meta.length_ms, 1000);
         assert_eq!(c.meta.source_ids, [7, 8]);
@@ -499,6 +599,180 @@ mod tests {
         assert_eq!(c.meta.speakers[2].pos, 0.6);
     }
 
+    fn record(frames: Vec<Audio>) -> Vec<Call> {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut track = Track::new(24000, &tx);
+        let mut end = OffsetDateTime::UNIX_EPOCH;
+        for a in frames {
+            end += Duration::from_secs_f64(a.samples.len() as f64 / 24000.);
+            track.push(Arc::new(a), end).unwrap();
+        }
+        track.finish().unwrap();
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn interruption_splits_at_first_beep_even_without_a_speaker_change() {
+        for src in [7, 8] {
+            let mut prior = sample(7);
+            prior.emergency = true;
+            prior.patch_from = Some(40);
+            let mut a = sample(src);
+            a.freq += 25000;
+            a.patch_from = Some(50);
+            a.priority = Priority::Onset(0);
+            a.samples.fill(0.5);
+            let mut frames = vec![prior.clone(), prior, a.clone()];
+            a.priority = Priority::Pending;
+            frames.extend(vec![a.clone(); 5]);
+            a.priority = Priority::Start;
+            a.broadcast_patch = Some(Box::new(crate::audio::BroadcastPatch {
+                origin: 50,
+                members: vec![a.group, 60],
+            }));
+            frames.push(a.clone());
+            a.priority = Priority::Live;
+            frames.push(a);
+            frames.push(sample(9));
+            let calls = record(frames);
+            let [before, alert] = &calls[..] else {
+                panic!("expected two calls")
+            };
+            assert_eq!(before.meta.length_ms, 400);
+            assert_eq!(before.meta.source_ids, [7]);
+            assert_eq!(before.meta.patch_sources, [40]);
+            assert!(before.meta.emergency);
+            assert!(!before.meta.speakers[0].priority_broadcast);
+            assert!(before.pcm.iter().all(|&v| v == 0));
+            assert_ne!(before.meta.correlation_id, alert.meta.correlation_id);
+            assert_eq!(alert.start - before.start, Duration::from_millis(400));
+            assert_eq!(alert.freq, before.freq + 25000);
+            assert_eq!(alert.meta.length_ms, 1800);
+            assert_eq!(alert.meta.source_ids, [src, 9]);
+            assert_eq!(alert.meta.patch_sources, [50]);
+            assert!(!alert.meta.emergency);
+            assert!(alert.pcm[..38400].iter().all(|&v| v == 16384));
+            assert_eq!(alert.meta.speakers[0].pos, 0.);
+            assert!(alert.meta.speakers[0].priority_broadcast);
+            assert_eq!(
+                alert.meta.speakers[0]
+                    .broadcast_patch
+                    .as_ref()
+                    .unwrap()
+                    .origin,
+                50
+            );
+            assert_eq!(alert.meta.speakers[1].pos, 1.6);
+        }
+    }
+
+    #[test]
+    fn rejected_and_unfinished_tones_keep_their_audio_and_speakers() {
+        let mut frames = vec![];
+        for (i, priority) in [
+            Priority::Normal,
+            Priority::Onset(0),
+            Priority::Pending,
+            Priority::Normal,
+            Priority::Onset(0),
+            Priority::Pending,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut a = sample(i as u32 + 1);
+            a.priority = priority;
+            a.samples.fill(i as f32 / 8.);
+            frames.push(a);
+        }
+        let calls = record(frames);
+        assert_eq!(calls.len(), 1);
+        let c = &calls[0];
+        assert_eq!(c.meta.length_ms, 1200);
+        assert_eq!(c.meta.source_ids, [1, 2, 3, 4, 5, 6]);
+        for (i, s) in c.meta.speakers.iter().enumerate() {
+            assert_eq!(s.pos, i as f64 / 5.);
+            assert!(!s.priority_broadcast);
+            assert_eq!(c.pcm[i * 4800], i as i16 * 4096);
+        }
+    }
+
+    #[test]
+    fn only_the_confirmed_candidate_moves_to_the_alert() {
+        let mut a = sample(8);
+        let mut frames = vec![sample(7)];
+        for priority in [
+            Priority::Onset(0),
+            Priority::Onset(960), // the real first beep starts 40 ms into this batch
+            Priority::Pending,
+            Priority::Start,
+        ] {
+            a.priority = priority;
+            frames.push(a.clone());
+        }
+        frames[2].samples[..960].fill(-0.5);
+        frames[2].samples[960..].fill(0.5);
+        let calls = record(frames);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].meta.length_ms, 440);
+        assert_eq!(calls[0].pcm.last(), Some(&-16384));
+        assert_eq!(calls[1].pcm.first(), Some(&16384));
+        assert_eq!(calls[1].start - calls[0].start, Duration::from_millis(440));
+        assert_eq!(calls[1].meta.length_ms, 560);
+        assert!(calls[1].meta.speakers[0].priority_broadcast);
+    }
+
+    #[test]
+    fn priority_patch_stays_with_the_alert_speaker_through_a_repatch_and_spooling() {
+        let mut a = sample(7);
+        let mut call = Call::new(&a, OffsetDateTime::UNIX_EPOCH);
+        append(&mut call, &a);
+        // An old pending job has no patch evidence on its speaker.
+        let legacy = serde_json::to_value(&call.meta).unwrap();
+        assert!(legacy["speakers"][0].get("broadcast_patch").is_none());
+        call.meta = serde_json::from_value(legacy).unwrap();
+        a.patch_from = Some(50);
+        a.priority = crate::audio::Priority::Start;
+        a.broadcast_patch = Some(Box::new(crate::audio::BroadcastPatch {
+            origin: 50,
+            members: vec![a.group, 65, 67],
+        }));
+        append(&mut call, &a);
+        let mut speech = sample(7);
+        speech.freq += 25000;
+        speech.patch_from = Some(51);
+        append(&mut call, &speech);
+        append(&mut call, &sample(8));
+
+        let stored: Metadata =
+            serde_json::from_slice(&serde_json::to_vec(&call.meta).unwrap()).unwrap();
+        let speakers = serde_json::to_value(&stored.speakers).unwrap();
+        assert_eq!(stored.patch_sources, [50, 51]);
+        assert_eq!(speakers[0]["priority_broadcast"], true);
+        assert_eq!(
+            speakers[0]["broadcast_patch"],
+            serde_json::json!({"origin":50,"members":[a.group,65,67]})
+        );
+        assert!(speakers[1].get("broadcast_patch").is_none());
+    }
+
+    #[test]
+    fn optional_patch_and_emergency_fields_survive_spooling() {
+        let mut a = sample(7);
+        let mut call = Call::new(&a, OffsetDateTime::UNIX_EPOCH);
+        let legacy = serde_json::to_value(&call.meta).unwrap();
+        assert!(legacy.get("patch_sources").is_none() && legacy.get("emergency").is_none());
+        call.meta = serde_json::from_value(legacy).unwrap();
+        a.emergency = true;
+        a.patch_from = Some(50);
+        append(&mut call, &a);
+        a.emergency = false;
+        append(&mut call, &a);
+        let stored: Metadata =
+            serde_json::from_slice(&serde_json::to_vec(&call.meta).unwrap()).unwrap();
+        assert!(stored.emergency);
+        assert_eq!(stored.patch_sources, [50]);
+    }
     #[test]
     fn recording_resume_after_transcriber_failure() {
         let base = env::temp_dir().join(Uuid::new_v4().to_string());
@@ -519,9 +793,9 @@ mod tests {
             key: "test-key".into(),
             ffmpeg: Command::new("ffmpeg").arg("-version").output().is_ok(),
         };
-        let mut call = Call::new(&sample(7), 24000);
-        call.append(&sample(7), 24000);
-        call.append(&sample(8), 24000);
+        let mut call = Call::new(&sample(7), OffsetDateTime::UNIX_EPOCH);
+        append(&mut call, &sample(7));
+        append(&mut call, &sample(8));
         let id = call.meta.correlation_id.clone();
         let dir = spool_path.join(format!("{id}.pending"));
         rec.finish(call).unwrap();

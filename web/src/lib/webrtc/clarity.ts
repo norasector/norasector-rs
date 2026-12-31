@@ -1,5 +1,5 @@
 // One playback-only speech filter. Keep the waveform, recording and RTC track untouched.
-export function speechFilter(context: BaseAudioContext) {
+export function speechFilter(context: BaseAudioContext, destination: AudioNode) {
   const lowCut = context.createBiquadFilter();
   lowCut.type = 'highpass';
   lowCut.frequency.value = 155;
@@ -27,6 +27,6 @@ export function speechFilter(context: BaseAudioContext) {
   const output = context.createGain();
   output.gain.value = 10 ** (-5 / 20);
   lowCut.connect(body).connect(presence).connect(compressor).connect(output);
-  output.connect(context.destination);
+  output.connect(destination);
   return lowCut;
 }

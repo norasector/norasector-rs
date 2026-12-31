@@ -2015,6 +2015,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "flate2",
  "futures-util",
  "prost",
  "prost-types",

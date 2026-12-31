@@ -6,7 +6,7 @@ import { updateRecording, updateTranscription } from '../state/recordings.svelte
 import { getIncidentsState } from '../state/incidents.svelte';
 import { getSummaryState } from '../state/summary.svelte';
 import { getAircraftState } from '../state/aircraft.svelte';
-import { setLiveStream } from './audio.svelte';
+import { setLiveStream, updateLiveCalls } from './audio.svelte';
 import { getChannelFallback } from '../utils/channels.svelte';
 import type { DataChannelMessage, TuneMessage } from './types';
 import type { ActivityItem } from '../api/types';
@@ -21,11 +21,18 @@ let dcConnected = $state(false);
 let audioReceiver = $state.raw<RTCRtpReceiver | null>(null);
 let epoch = 0;
 let channelsHaveBeenTuned = $state(false);
+const holdKey = 'norasector:channel-hold-ms';
+export const channelHoldOptions = [300, 500, 1000, 1500, 2000];
+const savedHold = Number(localStorage.getItem(holdKey));
+let channelHold = $state(channelHoldOptions.includes(savedHold) ? savedHold : 1000);
 
 // Callbacks set by the app to handle modals/notifications
 let onTooManyChannels: ((limit: number) => void) | null = null;
 let onDefaultsTuned: (() => void) | null = null;
 let pendingTune: TuneMessage | null = null;
+// The tuner replies once per tune on its ordered control channel. A reply
+// for a previous selection must not overwrite a newer pin or channel list.
+let inFlight: { latest: TuneMessage; count: number } | null = null;
 
 // Reconnection state
 let reconnecting = false;
@@ -41,6 +48,7 @@ export function getConnectionState() {
   return {
     get audioReceiver() { return audioReceiver; },
     get dcConnected() { return dcConnected; },
+    get channelHold() { return channelHold; },
     get channelsHaveBeenTuned() { return channelsHaveBeenTuned; },
   };
 }
@@ -55,6 +63,20 @@ export function setCallbacks(callbacks: {
   onReconnected = callbacks.onReconnected || null;
 }
 
+export function setChannelHold(ms: number) {
+  if (!channelHoldOptions.includes(ms) || channelHold === ms) return;
+  channelHold = ms;
+  localStorage.setItem(holdKey, String(ms));
+  if (pendingTune) {
+    pendingTune.hold_ms = ms;
+  } else if (inFlight) {
+    sendTune(inFlight.latest.tgids, inFlight.latest.priority);
+  } else if (dcConnected) {
+    const activity = getActivityState();
+    sendTune(activity.tunedTgids, activity.priorityChannel);
+  }
+}
+
 export function setPriority(channel: { system_id: number; tgid: number }) {
   const activity = getActivityState();
   activity.priorityChannel = channel;
@@ -64,6 +86,8 @@ export function setPriority(channel: { system_id: number; tgid: number }) {
 export function sendTune(tgids: Record<number, number[]>, priority?: { system_id: number; tgid: number }) {
   const msg: TuneMessage = {
     type: 'tune_tgids',
+    live_replay: true,
+    hold_ms: channelHold,
     tgids,
     priority,
   };
@@ -73,6 +97,7 @@ export function sendTune(tgids: Record<number, number[]>, priority?: { system_id
     return;
   }
 
+  inFlight = { latest: msg, count: (inFlight?.count ?? 0) + 1 };
   dataChannel.send(JSON.stringify(msg));
 }
 
@@ -81,6 +106,7 @@ export function sendTune(tgids: Record<number, number[]>, priority?: { system_id
  * Safe to call multiple times.
  */
 function cleanup() {
+  inFlight = null;
   clearTimeout(handshakeTimer);
   clearTimeout(activityTimer);
   if (incomingChannel) {
@@ -114,6 +140,7 @@ function cleanup() {
   dcConnected = false;
 
   audioReceiver = null;
+  updateLiveCalls(null);
   setLiveStream(null);
 
   const activityState = getActivityState();
@@ -239,8 +266,9 @@ function createPeerConnection(iceServers?: RTCIceServer[]) {
     dcConnected = true;
     // Send any pending tune on the outgoing channel
     if (pendingTune && dataChannel) {
-      dataChannel.send(JSON.stringify(pendingTune));
+      const { tgids, priority } = pendingTune;
       pendingTune = null;
+      sendTune(tgids, priority);
     }
   };
 
@@ -301,14 +329,20 @@ function createPeerConnection(iceServers?: RTCIceServer[]) {
         }
         expectActivity();
 
+        if (msg.replay) updateLiveCalls(msg.replay, dataChannel);
         const { active_system_id: system, active_tgid: tgid } = msg;
         const current = activity.activeChannel;
         if (system && tgid) {
           // Older tuners only publish speaker IDs in the shared activity snapshot.
           // An explicit zero from the audio frame means the speaker is unknown.
           const sourceId = msg.active_source_id ?? currentSpeaker(system, tgid);
-          if (current.tgid !== tgid || current.system_id !== system || current.sourceId !== sourceId) {
-            activity.activeChannel = { ...getChannelFallback(app.systemByTGID, system, tgid), sourceId };
+          const priorityBroadcast = msg.priority_broadcast === true;
+          if (current.tgid !== tgid || current.system_id !== system || current.sourceId !== sourceId
+              || current.priorityBroadcast !== priorityBroadcast) {
+            const replayId = priorityBroadcast
+              ? msg.replay?.calls.find(c => c.system_id === system && c.tgid === tgid && c.live)?.id
+              : undefined;
+            activity.activeChannel = { ...getChannelFallback(app.systemByTGID, system, tgid), sourceId, priorityBroadcast, replayId };
           }
         } else if (current.tgid) {
           activity.activeChannel = {};
@@ -342,6 +376,8 @@ function createPeerConnection(iceServers?: RTCIceServer[]) {
         break;
       case 'active_channel':
       case 'channels_tuned':
+        if (inFlight && --inFlight.count > 0) break;
+        inFlight = null;
         channelsHaveBeenTuned = true;
         activity.tunedTgids = (msg.tgids ?? {}) as any;
         activity.priorityChannel = msg.priority ?? { system_id: 0, tgid: 0 };

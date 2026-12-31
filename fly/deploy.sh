@@ -13,5 +13,9 @@ for service do
     fly config validate --strict -c "fly/$service/fly.toml"
 done
 for service do
-    fly deploy -c "fly/$service/fly.toml"
+    if [ "$service" = tuner ]; then
+        python3 fly/deploy_tuner.py
+    else
+        fly deploy -c "fly/$service/fly.toml"
+    fi
 done

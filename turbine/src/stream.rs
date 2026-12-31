@@ -1,6 +1,6 @@
 //! One independently paced mono Opus stream per system and talkgroup.
 //! Encode and write on a single thread so datagrams stay ordered.
-use crate::{Audio, config::Destination};
+use crate::{Audio, audio::Priority, config::Destination};
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use std::{
@@ -31,6 +31,8 @@ pub struct Packet {
     pub frame_number: u64,
     #[prost(bytes = "vec", tag = "7")]
     pub data: Vec<u8>,
+    #[prost(bool, tag = "8")]
+    pub priority_broadcast: bool,
 }
 
 impl Packet {
@@ -109,6 +111,9 @@ struct Encoder {
     queue: VecDeque<Packet>,
     next: Instant,
     flush: Instant,
+    // Hold only an unresolved tone sequence, starting at this frame number.
+    pending: Option<(u64, Instant)>,
+    priority: bool,
 }
 impl Encoder {
     fn new(rate: usize) -> Result<Self> {
@@ -121,6 +126,8 @@ impl Encoder {
             queue: VecDeque::new(),
             next: Instant::now(),
             flush: Instant::now(),
+            pending: None,
+            priority: false,
         })
     }
     fn packet(&mut self, n: usize) -> Result<()> {
@@ -131,17 +138,52 @@ impl Encoder {
             sample_length_microseconds: (n * 1000000 / self.rate) as u32,
             frame_number: self.seq,
             data,
+            priority_broadcast: self.priority,
             ..Default::default()
         });
         self.seq += 1;
         Ok(())
     }
     fn append(&mut self, a: &Audio) -> Result<()> {
-        if self.src != a.src && !self.buffer.is_empty() {
+        if let Priority::Onset(offset) = a.priority {
+            self.pending = None;
+            if offset > 0 {
+                self.append_pcm(a.src, Priority::Normal, &a.samples[..offset])?;
+            }
+            return self.append_pcm(a.src, Priority::Pending, &a.samples[offset..]);
+        }
+        self.append_pcm(a.src, a.priority, &a.samples)
+    }
+    fn append_pcm(&mut self, src: u32, status: Priority, samples: &[f32]) -> Result<()> {
+        let priority = matches!(status, Priority::Start | Priority::Live);
+        if !self.buffer.is_empty()
+            && (self.src != src
+                || priority != self.priority
+                || (status == Priority::Pending && self.pending.is_none()))
+        {
             self.packet(self.buffer.len())?;
         }
-        self.src = a.src;
-        self.buffer.extend_from_slice(&a.samples);
+        let now = Instant::now();
+        if status == Priority::Pending {
+            let first = self.pending.map_or(self.seq, |(first, _)| first);
+            // Bound the delay even for a malformed sequence of repeated short pulses.
+            self.pending =
+                (self.seq - first < 45).then(|| (first, now + Duration::from_millis(480)));
+        } else if let Some((first, _)) = self.pending.take()
+            && status == Priority::Start
+        {
+            for packet in self
+                .queue
+                .iter_mut()
+                .rev()
+                .take_while(|p| p.frame_number >= first)
+            {
+                packet.priority_broadcast = true;
+            }
+        }
+        self.priority = priority;
+        self.src = src;
+        self.buffer.extend_from_slice(samples);
         let n = self.rate / 25;
         while self.buffer.len() >= n {
             self.packet(n)?;
@@ -149,7 +191,14 @@ impl Encoder {
         self.flush = Instant::now() + Duration::from_millis(60);
         Ok(())
     }
+    fn hold_until(&self) -> Option<Instant> {
+        let (first, until) = self.pending?;
+        (self.queue.front()?.frame_number >= first).then_some(until)
+    }
     fn deadline(&self) -> Option<Instant> {
+        if let Some(until) = self.hold_until() {
+            return Some(until);
+        }
         if !self.queue.is_empty() {
             Some(self.next)
         } else if !self.buffer.is_empty() {
@@ -198,10 +247,14 @@ impl Stream {
             let now = Instant::now();
             let mut wake = None::<Instant>;
             for (&(system_id, tgid), e) in &mut encoders {
+                if draining || e.pending.is_some_and(|(_, until)| now >= until) {
+                    e.pending = None;
+                }
                 if e.queue.is_empty() && !e.buffer.is_empty() && (draining || now >= e.flush) {
                     e.packet(e.buffer.len())?;
                 }
                 if now >= e.next
+                    && e.hold_until().is_none()
                     && let Some(mut p) = e.queue.pop_front()
                 {
                     if now - e.next > Duration::from_millis(20) {
@@ -249,7 +302,11 @@ impl Stream {
                         }
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     };
-                    if e.queue.len() < 50 {
+                    if e.queue.len() < 50
+                        || (e.queue.len() < 100
+                            && (e.pending.is_some()
+                                || e.queue.front().is_some_and(|p| p.priority_broadcast)))
+                    {
                         e.append(&a)?;
                     } else {
                         eprintln!("UDP backlog, dropping audio for {}", a.group);
@@ -267,6 +324,47 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn priority_includes_buffered_beeps_but_neither_adjacent_call() {
+        for decision in [Priority::Normal, Priority::Start] {
+            let mut e = Encoder::new(8000).unwrap();
+            let mut a = Audio {
+                src: 7,
+                samples: vec![0.; 160],
+                ..Default::default()
+            };
+            a.samples.resize(320, 0.);
+            a.priority = Priority::Onset(160);
+            e.append(&a).unwrap();
+            a.samples.truncate(160);
+            a.priority = Priority::Pending;
+            for _ in 0..62 {
+                e.append(&a).unwrap();
+            }
+            assert_eq!(e.hold_until(), None);
+            assert!(!e.queue.pop_front().unwrap().priority_broadcast);
+            assert!(e.hold_until().is_some());
+            a.priority = decision;
+            e.append(&a).unwrap();
+            assert_eq!(e.hold_until(), None);
+            a.priority = Priority::Normal;
+            a.samples.resize(320, 0.);
+            e.append(&a).unwrap();
+            assert!(!e.queue.pop_back().unwrap().priority_broadcast);
+            assert_eq!(
+                e.queue
+                    .iter()
+                    .map(|p| p.sample_length_microseconds)
+                    .sum::<u32>(),
+                1_280_000
+            );
+            assert!(
+                e.queue
+                    .iter()
+                    .all(|p| p.priority_broadcast == (decision == Priority::Start))
+            );
+        }
+    }
 
     #[test]
     fn matches_turbine_common_datagram() {
@@ -281,6 +379,7 @@ mod tests {
             }),
             frame_number: 1 << 32,
             data: vec![0xf8, 0xff, 0xfe],
+            priority_broadcast: false,
         };
         let expected = include_bytes!("../../tests/fixtures/opus-frame.bin");
         assert_eq!(packet.datagram().unwrap().as_slice(), expected);
@@ -296,6 +395,7 @@ mod tests {
                 src: 7,
                 freq: 851125000,
                 samples: vec![0.; rate * 180 / 1000],
+                ..Default::default()
             };
             encoder.append(&audio).unwrap();
             audio.src = 8;

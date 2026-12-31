@@ -5,6 +5,7 @@
   import { connect, getConnectionState } from '../../lib/webrtc/connection.svelte';
   import PlayIcon from '../shared/icons/PlayIcon.svelte';
   import PauseIcon from '../shared/icons/PauseIcon.svelte';
+  import Volume from './Volume.svelte';
   import { channelName, duration } from './model';
 
   let { count, subtitle, onchannels }: { count: number; subtitle: string; onchannels: () => void } = $props();
@@ -21,16 +22,18 @@
     if (audio.status === 'blocked') return 'Tap to listen';
     if (audio.status === 'error') return 'Audio failed · Retry';
     if (audio.status === 'starting') return 'Buffering…';
-    if (audio.clip) return (active ? 'Replay' : 'Paused') + ' · ' + channelName(audio.clip);
+    const selection = audio.clip ?? audio.rewind;
+    if (selection) return (active ? 'Replay' : 'Paused') + ' · ' + channelName(selection);
     if (!active) return audio.livePaused ? 'Paused' : 'Tap to resume';
     return 'Listening · ' + count + (count === 1 ? ' channel' : ' channels');
   });
   $effect(() => {
-    map.activeSystemId = audio.clip?.system_id ?? null;
-    map.activeTgid = audio.clip?.tgid ?? null;
+    const selection = audio.clip ?? audio.rewind;
+    map.activeSystemId = selection?.system_id ?? null;
+    map.activeTgid = selection?.tgid ?? null;
     if (navigator.mediaSession && typeof MediaMetadata !== 'undefined') {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: audio.clip ? 'Replay · ' + channelName(audio.clip) : subtitle,
+        title: selection ? 'Replay · ' + channelName(selection) : subtitle,
         artist: 'NoraSector',
         artwork: [
           { src: '/icons/norasector-512.png', sizes: '512x512', type: 'image/png' },
@@ -66,12 +69,14 @@
     </div>
   {:else}
     <button class="details" onclick={() => (failed ? connect() : togglePlay())}>
-      <strong aria-live="polite">{status}</strong><small>{subtitle}</small>
+      <strong aria-live="polite">{status}</strong>
+      <small>{audio.rewind ? duration(audio.rewind.position_ms / 1000) + ' / ' + duration(audio.rewind.duration_ms / 1000) : subtitle}</small>
     </button>
   {/if}
-  {#if audio.clip}
+  <Volume />
+  {#if audio.clip || audio.rewind}
     <button class="back" onclick={finishReplay}>
-      {audio.livePaused ? 'End replay' : 'Go live'}
+      {audio.returnPaused ? 'End replay' : 'Go live'}
     </button>
   {:else}
     <button aria-label="Manage channels" onclick={onchannels}>
@@ -92,6 +97,8 @@
 
 <style>
   .player {
+    position: relative;
+    flex: none;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -137,10 +144,19 @@
     align-items: center;
   }
   .seek small {
+    flex: none;
     font-size: 11px;
     font-variant-numeric: tabular-nums;
   }
-  @media (max-width: 360px) {
+  @media (max-width: 375px) {
+    .player {
+      padding-inline: 10px;
+      gap: 3px;
+    }
+    .details {
+      margin-left: 3px;
+      font-size: 14px;
+    }
     .seek {
       display: grid;
       grid-template-columns: minmax(0, 1fr);

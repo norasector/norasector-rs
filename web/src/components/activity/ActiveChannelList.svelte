@@ -3,6 +3,7 @@
   import ActiveChannelItem from './ActiveChannelItem.svelte';
   import { getActivityState, isTuned, getLastSeenMs } from '../../lib/state/activity.svelte';
   import { getAppState } from '../../lib/state/app.svelte';
+  import { liveGroup } from '../../lib/state/patches.svelte';
   import { getChannelFallback, useNow } from '../../lib/utils/channels.svelte';
   import type { TuneChannelHandler } from '../../lib/api/types';
 
@@ -35,12 +36,14 @@
       order: number;
     }> = [];
 
+    const shown = new Set(items.filter(c => isTuned(c.system_id, c.tgid)).map(liveGroup));
     for (const item of items) {
-      // Skip tuned channels
-      if (isTuned(item.system_id, item.tgid)) continue;
       // Skip old activity
       const elapsed = getLastSeenMs(item.system_id, item.tgid, now) ?? item.last_seen_ms;
       if (elapsed >= 5000) continue;
+      const group = liveGroup(item);
+      if (shown.has(group)) continue;
+      shown.add(group);
 
       const chanInfo = getChannelFallback(sysMap, item.system_id, item.tgid);
 

@@ -153,6 +153,7 @@ mod tests {
             src: if freq == 1 { 23 } else { 0 },
             freq,
             samples: vec![1.],
+            ..Default::default()
         }
     }
 

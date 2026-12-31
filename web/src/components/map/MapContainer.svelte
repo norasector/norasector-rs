@@ -11,6 +11,7 @@
   import { getAircraftState, type Aircraft } from '../../lib/state/aircraft.svelte';
   import { region } from '../../lib/api/systems';
   import { fetchLayer } from '../../lib/api/layers';
+  import { aircraftSvg } from '../../lib/utils/aircraft-icons';
   import { formatRelativeTime, formatTime } from '../../lib/utils/format';
   import { isIncidentSerious } from '../../lib/utils/channels.svelte';
   import type { Incident, ChannelInfo, TuneChannelHandler } from '../../lib/api/types';
@@ -52,14 +53,8 @@
   let animFrameId: number;
 
   function getAircraftIcon(ac: Aircraft): L.DivIcon {
-    // The heading vector rotates around the reported position.
-    const color = ac.type === 'medevac' ? '#ff988d' : ac.type === 'helicopter' ? '#b7e6ff' : '#ffe09c';
     return L.divIcon({
-      html: `<svg class="aircraft-marker" width="32" height="32" viewBox="0 0 32 32"
-        style="transform: rotate(${Number(ac.track)}deg)" aria-hidden="true">
-        <path d="M16 1v10" stroke="${color}" stroke-width="1.5"/>
-        <path d="M16 5L25 27L16 22L7 27Z" fill="${color}" stroke="#08141d" stroke-width="4" stroke-linejoin="round" paint-order="stroke"/>
-      </svg>`,
+      html: aircraftSvg(ac),
       className: '',
       iconSize: [32, 32],
       iconAnchor: [16, 16],

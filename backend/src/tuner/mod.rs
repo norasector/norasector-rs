@@ -1,4 +1,6 @@
+mod handoff;
 mod hub;
+mod replay;
 mod session;
 mod socket;
 use crate::{
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     net::UdpSocket,
-    sync::Semaphore,
+    task::JoinSet,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -59,9 +61,8 @@ pub struct Answer {
     pub local_description: Option<RTCSessionDescription>,
 }
 
-async fn rtc() -> Result<API> {
+async fn rtc(port: u16) -> Result<API> {
     let mut settings = SettingEngine::default();
-    let port = number("UDPMUXPORT", 0u16)?;
     let v4 = optional("EXTERNALIP");
     // Fly routes public UDP through a second IPv4 on the VM. A wildcard
     // socket can reply from the primary address and lose the ICE handshake.
@@ -116,13 +117,51 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
     let max = number("MAXCONNECTIONS", 50usize)?;
     let limit = number("MAXTUNEDCHANNELS", 12usize)?;
     ensure!(max > 0 && limit > 0, "tuner limits must be positive");
-    let capacity = Arc::new(Semaphore::new(max));
     let topic = queue(number("BETAHANDLER", false)?);
-    let api = Arc::new(rtc().await?);
+    let port = number("UDPMUXPORT", 0u16)?;
+    let api = Arc::new(rtc(port).await?);
+    let mut handoff = if number("TUNER_HANDOFF", false)? {
+        ensure!(port != 0, "tuner handoff requires UDPMUXPORT");
+        Some(handoff::Handoff::new(&bus, topic, port).await?)
+    } else {
+        None
+    };
     let hub = hub::Hub::start(bus.clone(), catalog, limit)?;
+    let heartbeat = handoff.as_ref().map(|gate| gate.heartbeat.subscribe());
+    let health = async {
+        match heartbeat {
+            Some(rx) => handoff::health(hub.clone(), rx, number("HTTPPORT", 8180u16)?).await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut peers = JoinSet::new();
     tracing::info!(topic, max, "Tuner ready");
+    tokio::select! {
+        result = health => return result,
+        result = accept(&hub, api, topic, max, &mut handoff, &mut peers) => return result,
+        _ = crate::shutdown() => {}
+    }
+
+    // Stop claiming offers first. Closing the data channels causes existing
+    // browsers to reconnect and resubmit their tune without waiting for ICE.
+    if let Some(gate) = handoff {
+        gate.release(&bus).await;
+    }
+    let _ = hub.events.send(hub::Event::Shutdown);
+    let _ = timeout(Duration::from_secs(3), peers.join_all()).await;
+    Ok(())
+}
+
+async fn accept(
+    hub: &Arc<hub::Hub>,
+    api: Arc<API>,
+    topic: &str,
+    max: usize,
+    handoff: &mut Option<handoff::Handoff>,
+    peers: &mut JoinSet<()>,
+) -> Result<()> {
     loop {
-        let mut conn = match bus.client.get_multiplexed_async_connection().await {
+        let mut conn = match hub.bus.client.get_multiplexed_async_connection().await {
             Ok(c) => c,
             Err(error) => {
                 tracing::warn!(%error,"reconnecting queue");
@@ -131,12 +170,30 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
             }
         };
         loop {
-            let permit = capacity.clone().acquire_owned().await?;
-            let pair: redis::RedisResult<Option<(String, String)>> = conn.blpop(topic, 5.).await;
-            let payload = match pair {
-                Ok(Some((_, v))) => v,
+            while peers.try_join_next().is_some() {}
+            let result = if let Some(gate) = handoff {
+                if !hub.subscribed.load(std::sync::atomic::Ordering::Relaxed) {
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                gate.next(&mut conn, topic, peers.len() < max).await
+            } else {
+                if peers.len() >= max {
+                    peers.join_next().await;
+                    continue;
+                }
+                let pair: redis::RedisResult<Option<(String, String)>> =
+                    conn.blpop(topic, 5.).await;
+                pair.map(|v| v.map(|(_, payload)| payload))
+            };
+            let payload = match result {
+                Ok(Some(v)) => v,
                 Ok(None) => continue,
-                Err(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "offer queue unavailable");
+                    sleep(Duration::from_secs(1)).await;
+                    break;
+                }
             };
             let Ok(req) = serde_json::from_str::<Request>(&payload) else {
                 continue;
@@ -152,8 +209,7 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> Result<()> {
             }
             let hub = hub.clone();
             let api = api.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
+            peers.spawn(async move {
                 if let Err(error) = serve(api, hub, req).await {
                     tracing::warn!(%error,"Peer ended");
                 }

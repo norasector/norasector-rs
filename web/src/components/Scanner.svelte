@@ -2,9 +2,11 @@
   import type { Incident, TuneChannelHandler, SetPriorityHandler } from '../lib/api/types';
   import { onMount, tick } from 'svelte';
   import { finishReplay, getAudioState, setSpeechClarity } from '../lib/webrtc/audio.svelte';
+  import { channelHoldOptions, getConnectionState, setChannelHold } from '../lib/webrtc/connection.svelte';
   import { fetchAliases } from '../lib/api/talkers';
   import { getTalkerState } from '../lib/state/talkers.svelte';
-  import { getActivityState } from '../lib/state/activity.svelte';
+  import { getActivityState, type Broadcast } from '../lib/state/activity.svelte';
+  import { patchOverview } from '../lib/state/patches.svelte';
   import { getShareUrl } from '../lib/state/channels.svelte';
   import { channelPresets, generateChannelLink } from '../lib/utils/channels';
   import { channels, channelName, id, type Channel } from './scanner/model';
@@ -12,6 +14,9 @@
   import Live from './scanner/Live.svelte';
   import History from './scanner/History.svelte';
   import ChannelBrowser from './activity/ChannelBrowser.svelte';
+  // A long-running scanner tab can outlive the deployed JS chunks.
+  import SummaryPanel from './activity/SummaryPanel.svelte';
+  import ActivePatches from './activity/ActivePatches.svelte';
   import { support } from '../lib/site';
   import Modal from './shared/Modal.svelte';
   import BrandMark from './shared/BrandMark.svelte';
@@ -43,6 +48,7 @@
     onretry: () => void;
   } = $props();
   const activity = getActivityState();
+  const connection = getConnectionState();
   const audio = getAudioState();
   onMount(() => {
     const talkers = getTalkerState();
@@ -52,6 +58,7 @@
         .catch(() => {}); // Numeric source IDs remain available offline.
   });
   const tuned = $derived(channels());
+  let live = $state<Live>();
   const region = $derived(
     channelPresets.find((p) => generateChannelLink(p.tgids) === generateChannelLink(activity.tunedTgids))
       ?.label ?? 'My channels',
@@ -67,29 +74,44 @@
   let filter = $state<Channel | null>(null);
   let call = $state<Incident>();
   let source = $state<number>();
+  let broadcast = $state.raw<Broadcast>();
+  // Sites can supply a receiver walkthrough in their web overlay.
+  const loadGuide = Object.values(import.meta.glob<{
+    default: import('svelte').Component<{ onclose: () => void }>;
+  }>('./how-it-works/HowItWorks.svelte')).at(0);
+  let showHowItWorks = $state(false);
+  let menuButton: HTMLButtonElement;
+  function closeGuide() {
+    showHowItWorks = false;
+    menuButton.focus();
+  }
+
   let menu = $state(false);
+  let showPatches = $state(false);
+  const patches = $derived(patchOverview());
   let sharing = $state(false);
   let autoConnect = $state(!!localStorage.getItem('norasector:auto-connect'));
   let content: HTMLDivElement;
   let liveScroll = $state<number>();
   // Keep Recordings in the same document so the browser's back gesture
   // can restore Live without replacing the WebRTC connection.
-  function historyFromLive(channel?: Channel, speaker?: number, detail = true) {
+  function historyFromLive(channel?: Channel | Broadcast, speaker?: number, detail = true) {
     const top = detail ? content.scrollTop : undefined;
     const entry = {
       channel: channel && { system_id: channel.system_id, tgid: channel.tgid },
+      broadcast: channel && 'heardAt' in channel && !speaker ? channel : undefined,
       speaker,
       top,
     };
     history.pushState({ noraRecordings: entry }, '');
-    openHistory(channel, undefined, speaker);
+    openHistory(entry.channel, undefined, speaker, entry.broadcast);
     liveScroll = top;
   }
 
   function navigateHistory(event: PopStateEvent) {
     const entry = event.state?.noraRecordings;
     if (entry) {
-      openHistory(entry.channel, undefined, entry.speaker);
+      openHistory(entry.channel, undefined, entry.speaker, entry.broadcast);
       liveScroll = entry.top;
     } else if (tab === 'Recordings') {
       void backToLive();
@@ -103,7 +125,7 @@
     if (tab === 'Live') content.scrollTop = top;
   }
   function go(name: string) {
-    if (name === 'Live' && audio.clip) finishReplay();
+    if (name === 'Live' && (audio.clip || audio.rewind)) finishReplay();
     // Consume the entry on explicit navigation too. The popstate handler
     // ignores it once another tab is already selected.
     if (tab === 'Recordings' && name !== tab && history.state?.noraRecordings) history.back();
@@ -111,9 +133,10 @@
     tab = name;
     if (content) content.scrollTop = 0;
   }
-  export function openHistory(channel?: Channel, incident?: Incident, speaker?: number) {
+  export function openHistory(channel?: Channel, incident?: Incident, speaker?: number, alert?: Broadcast) {
     liveScroll = undefined;
     source = speaker;
+    broadcast = alert;
     filter = channel ?? null;
     call = incident;
     go('Recordings');
@@ -125,7 +148,7 @@
     activity.isTransmitting && activity.activeChannel.tgid
       ? channelName(activity.activeChannel as Channel)
       : tuned.length
-        ? 'Scanning · ' + region
+        ? live?.liveSubtitle() ?? 'Scanning · ' + region
         : 'No channels selected',
   );
 </script>
@@ -134,7 +157,7 @@
 
 <div class="scanner">
   <header class="between">
-    <button class="brand" aria-label="NoraSector menu" onclick={() => (menu = true)}>
+    <button bind:this={menuButton} class="brand" aria-label="NoraSector menu" onclick={() => (menu = true)}>
       <BrandMark />
       NoraSector
     </button>
@@ -150,6 +173,7 @@
   <div bind:this={content} class={['content', { flush: tab === 'Fire map' }]}>
     {#if tab === 'Live' || tab === 'Recordings'}
       <Live
+        bind:this={live}
         compact={tab === 'Recordings'}
         {tuned}
         {ontunechannel}
@@ -163,6 +187,7 @@
       <History
         channel={filter}
         incident={call}
+        {broadcast}
         {source}
         onback={liveScroll === undefined ? undefined : backToLive}
       />
@@ -196,9 +221,7 @@
         <p>Couldn't load the map. Reopen the tab to retry.</p>
       {/await}
     {:else if tab === 'Blotter'}
-      {#await import('./activity/SummaryPanel.svelte') then summary}
-        <summary.default />
-      {/await}
+      <SummaryPanel />
     {/if}
   </div>
   <Player count={tuned.length} {subtitle} onchannels={() => go('Channels')} />
@@ -246,6 +269,34 @@
       />
       <span>Speech clarity<small id="clarity-info" class="block text-neutral-400">Emphasize voices on live radio and replay.</small></span>
     </label>
+    <label class="hold">
+      <span>Channel hold<small id="hold-info" class="block text-neutral-400">Wait for a reply before scanning other channels.</small></span>
+      <select
+        aria-label="Channel hold"
+        aria-describedby="hold-info"
+        value={connection.channelHold}
+        onchange={(event) => setChannelHold(Number(event.currentTarget.value))}
+      >
+        {#each channelHoldOptions as ms}
+          <option value={ms}>{ms / 1000} s</option>
+        {/each}
+      </select>
+    </label>
+    <button
+      aria-label="Active patches"
+      aria-haspopup="dialog"
+      class="flex items-center gap-2"
+      onclick={() => {
+        menu = false;
+        showPatches = true;
+      }}
+    >
+      Active patches
+      {#if patches.status === 'ready'}
+        <span class="patch-count">{patches.groups.length}</span>
+      {/if}
+      <ChevronIcon class="size-4 ml-auto text-neutral-400" />
+    </button>
     <button onclick={() => go('Blotter')}>Blotter · Radio summaries</button>
     <button
       onclick={() => {
@@ -260,6 +311,17 @@
         aria-label="Channel link"
         onclick={(e) => e.currentTarget.select()}
       />{/if}
+    {#if loadGuide}
+      <button
+        aria-haspopup="dialog"
+        onclick={() => {
+          menu = false;
+          showHowItWorks = true;
+        }}
+      >
+        How it works
+      </button>
+    {/if}
     <button
       onclick={() => {
         menu = false;
@@ -279,6 +341,23 @@
       </button>
     {/if}
   </div>
+</Modal>
+{#if showHowItWorks && loadGuide}
+  {#await loadGuide()}
+    <Modal bind:open={showHowItWorks} title="How NoraSector works" onclose={closeGuide}>
+      <p role="status">Loading walkthrough…</p>
+    </Modal>
+  {:then guide}
+    <guide.default onclose={closeGuide} />
+  {:catch}
+    <Modal bind:open={showHowItWorks} title="How NoraSector works" onclose={closeGuide}>
+      <p>Couldn’t load the walkthrough. Refresh the page and try again.</p>
+    </Modal>
+  {/await}
+{/if}
+
+<Modal bind:open={showPatches} title="Active patches" maxWidth="max-w-md">
+  <ActivePatches {ontunechannel} />
 </Modal>
 
 <style>
@@ -412,10 +491,33 @@
     display: grid;
     gap: 4px;
   }
+  .hold {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 8px 0;
+  }
+  .hold select {
+    flex: none;
+    min-width: 88px;
+    min-height: 44px;
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+  }
   .menu button {
     text-align: left;
     padding: 13px 0;
     border-bottom: 1px solid var(--color-border);
+  }
+  .patch-count {
+    min-width: 22px;
+    padding: 1px 6px;
+    background: #99dfd71a;
+    color: #99dfd7;
+    border-radius: 12px;
+    font-size: 13px;
+    font-weight: 650;
+    text-align: center;
   }
   .hint {
     color: #b0b0b0;

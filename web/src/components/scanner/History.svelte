@@ -1,29 +1,34 @@
 <script lang="ts">
   import { fetchRecordingsForChannel } from '../../lib/api/recordings';
   import { clipKey, mergeRecordings, preloadHistory } from '../../lib/state/recordings.svelte';
-  import { getActivityState } from '../../lib/state/activity.svelte';
-  import { getAudioState, playClips } from '../../lib/webrtc/audio.svelte';
+  import { getActivityState, type Broadcast } from '../../lib/state/activity.svelte';
+  import { getAudioState, playClips, replayTransmission, type Clip } from '../../lib/webrtc/audio.svelte';
   import BackButton from './BackButton.svelte';
   import { getAliasName } from '../../lib/state/talkers.svelte';
   import Speakers from './Speakers.svelte';
   import DownloadIcon from '../shared/icons/DownloadIcon.svelte';
   import { useNow } from '../../lib/utils/channels.svelte';
   import { formatTime } from '../../lib/utils/format';
-  import { channelName, channels, id, recent, play, age, duration, transcript, type Channel } from './model';
+  import { broadcastLabel, channelName, channels, findBroadcast, id, recent, play, age, duration, transcript, type Channel } from './model';
   import type { Incident } from '../../lib/api/types';
 
   let {
     channel = null,
     incident,
     source,
+    broadcast,
     onback,
-  }: { onback?: () => void; channel: Channel | null; incident?: Incident; source?: number } = $props();
+  }: { onback?: () => void; channel: Channel | null; incident?: Incident; source?: number; broadcast?: Broadcast } = $props();
   let filter = $state<Channel | null>(null);
   let call = $state<Incident | undefined>();
+  let target = $state.raw<Broadcast>();
+  let fetched = $state.raw<Clip>();
   $effect(() => {
     filter = channel;
     call = incident;
     speaker = source;
+    target = broadcast;
+    fetched = undefined;
   });
   const audio = getAudioState();
   const activity = getActivityState();
@@ -36,33 +41,79 @@
   const options = $derived(filter && !tuned.some((c) => id(c) === id(filter!)) ? [filter, ...tuned] : tuned);
   let speaker = $state<number>();
   let limit = $state(30);
+  const featured = $derived(target && (findBroadcast(recent(target), target) ?? fetched));
+  const live = $derived(audio.transmissions.find(c => c.id === target?.replayId));
+  const waiting = $derived(target && clock.now - target.heardAt < 150_000);
+
+  // The public channel window can outlast both the initial page and the
+  // 500 clips kept in memory. Only page back as far as this broadcast.
+  async function loadBroadcast(b: Broadcast, signal: AbortSignal) {
+    const size = 250;
+    for (let offset = 0; offset < 1000; offset += size) {
+      const data = await fetchRecordingsForChannel(b.system_id, b.tgid, size, offset, signal);
+      if (signal.aborted) return;
+      if (!offset) mergeRecordings(data);
+      const page = data[b.system_id]?.[b.tgid] ?? [];
+      const match = findBroadcast(page, b);
+      if (match) {
+        fetched = { ...match, system_id: b.system_id, tgid: b.tgid };
+        return;
+      }
+      if (page.length < size || Date.parse(page[page.length - 1].timestamp) < b.heardAt - 125_000) return;
+    }
+  }
+
   $effect(() => {
     retry;
     limit = 30;
     const c = filter;
-    let disposed = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     loading = true;
     failed = false;
-    const request = c
-      ? fetchRecordingsForChannel(c.system_id, c.tgid).then(mergeRecordings)
-      : preloadHistory(activity.tunedTgids);
+    const request = target ? loadBroadcast(target, signal)
+      : c ? fetchRecordingsForChannel(c.system_id, c.tgid, 250, 0, signal).then(mergeRecordings)
+        : preloadHistory(activity.tunedTgids);
     request
       .catch(() => {
-        if (!disposed) failed = true;
+        if (!signal.aborted) failed = true;
       })
       .finally(() => {
-        if (!disposed) loading = false;
+        if (!signal.aborted) loading = false;
       });
+    return () => controller.abort();
+  });
+
+  // Relayed announcements may arrive on an untuned channel, so we cannot
+  // rely on receiving recordings_updated. Stop on a match or navigation.
+  $effect(() => {
+    const b = target;
+    if (!b || featured || loading || failed || !waiting || !activity.visible) return;
+    const { system_id, tgid } = b;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer = setTimeout(check, 2500);
+    async function check() {
+      try {
+        const data = await fetchRecordingsForChannel(system_id, tgid, 10, 0, signal);
+        if (signal.aborted) return;
+        mergeRecordings(data);
+        timer = setTimeout(check, 5000);
+      } catch {
+        if (!signal.aborted) failed = true;
+      }
+    }
     return () => {
-      disposed = true;
+      clearTimeout(timer);
+      controller.abort();
     };
   });
 
-  const list = $derived(
-    (filter ? recent(filter) : tuned.flatMap(recent))
-      .slice()
-      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)),
-  );
+  const list = $derived.by(() => {
+    const clips = filter ? recent(filter).slice() : tuned.flatMap(recent);
+    if (featured && !clips.some(r => r.file_url === featured?.file_url)) clips.push(featured);
+    return clips.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  });
   const shown = $derived(
     list.filter(
       (r) =>
@@ -70,6 +121,8 @@
         (!speaker || r.source_ids?.includes(speaker) || r.speakers?.some((s) => s.src === speaker)),
     ),
   );
+  // Promote the alert visually without changing the chronological playlist.
+  const rows = $derived(featured ? shown.filter(r => r.file_url !== featured?.file_url) : shown);
   const speakerName = $derived.by(() => {
     if (!speaker || !filter) return;
     for (const r of list) {
@@ -99,12 +152,13 @@
       filter = options.find((c) => id(c) === e.currentTarget.value) ?? null;
       call = undefined;
       speaker = undefined;
+      target = undefined;
     }}
   >
     <option value="">My channels</option>
     {#each options as c}<option value={id(c)}>{channelName(c)}</option>{/each}
   </select>
-  <select aria-label="Time window" bind:value={minutes}>
+  <select aria-label="Time window" bind:value={minutes} onchange={() => target = undefined}>
     <option value={0}>Recent</option>
     <option value={5}>Last 5 min</option>
     <option value={15}>Last 15 min</option>
@@ -117,23 +171,62 @@
     {call.type} · {call.address}<br />▶ Closest recording by time · {formatTime(nearest.timestamp)}
   </button>
 {/if}
+{#if target}
+  <section class="broadcast" aria-label="Last priority broadcast" aria-live="polite">
+    {#if featured}
+      {@render recording(featured)}
+    {:else}
+      <div class="pending">
+        <strong>Priority broadcast</strong>
+        <small>{channelName(target)} · {formatTime(new Date(target.heardAt).toISOString())}</small>
+        {#if live}
+          <button class="chip" onclick={() => live && replayTransmission(live)}>▶ Replay from start</button>
+        {:else if loading}
+          <p>Looking for the recording…</p>
+        {:else if failed}
+          <button onclick={() => retry++}>Couldn’t load the broadcast. Retry</button>
+        {:else if waiting}
+          <p>Waiting for the recording. It will appear here automatically.</p>
+        {:else}
+          <p>This broadcast isn’t in recent recordings.</p>
+          <button class="chip" onclick={() => retry++}>Check again</button>
+        {/if}
+      </div>
+    {/if}
+  </section>
+{/if}
 <div class="between">
   <small>{shown.length} recording{shown.length === 1 ? '' : 's'}{loading ? ' · Loading…' : ''}</small>
   {#if shown.length}
     <button class="chip" onclick={() => playClips(shown.slice().reverse())}>▶ Play oldest first</button>
   {/if}
 </div>
-{#if failed}<button onclick={() => retry++}>Couldn’t load history. Retry</button>{/if}
+{#if failed && (!target || featured)}<button onclick={() => retry++}>Couldn’t load history. Retry</button>{/if}
 {#if speaker}
   <button class="chip" onclick={() => (speaker = undefined)}>Speaker {speakerName} ×</button>
 {/if}
-{#each shown.slice(0, limit) as r (clipKey(r))}
+{#each rows.slice(0, limit) as r (clipKey(r))}
+  {@render recording(r)}
+{:else}
+  {#if !target && !loading && !failed}<p>No recordings found in this window.</p>{/if}
+{/each}
+
+{#if rows.length > limit}<button class="chip" onclick={() => (limit += 30)}>Show more</button>{/if}
+
+{#snippet recording(r: Clip)}
   {const selected = $derived(audio.clip?.file_url === r.file_url)}
+  {const broadcast = $derived(broadcastLabel(r))}
   <div class="entry">
     <button class={['record', { selected }]} onclick={() => play(r)}>
       <span class="circle">{selected && audio.status === 'playing' ? 'Ⅱ' : '▶'}</span>
       <span class="body">
         <span class="between"><strong>{channelName(r)}</strong><small>{age(clock.now, r)} ago</small></span>
+        {#if broadcast}
+          <strong class="text-amber-400">{broadcast.title}</strong>
+          {#if broadcast.origin}
+            <small class="origin">Originated on {broadcast.origin}</small>
+          {/if}
+        {/if}
         <span class="text">{transcript(clock.now, r)}</span>
         <small>{duration(r.length_ms / 1000)} · {new Date(r.timestamp).toLocaleTimeString()}</small>
       </span>
@@ -144,6 +237,7 @@
         recording={r}
         position={selected ? audio.position : undefined}
         onfilter={(src) => {
+          target = undefined;
           filter = { system_id: r.system_id, tgid: r.tgid };
           speaker = src;
         }}
@@ -155,11 +249,7 @@
       {/if}
     </div>
   </div>
-{:else}
-  {#if !loading && !failed}<p>No recordings found in this window.</p>{/if}
-{/each}
-
-{#if shown.length > limit}<button class="chip" onclick={() => (limit += 30)}>Show more</button>{/if}
+{/snippet}
 
 <style>
   .heading {
@@ -209,6 +299,10 @@
     color: #0a0a0a;
     background: var(--color-accent-orange);
   }
+  .origin {
+    display: block;
+    font-weight: 600;
+  }
   .text {
     display: block;
     font-size: 14px;
@@ -241,5 +335,31 @@
   }
   .entry {
     border-bottom: 1px solid var(--line);
+  }
+  .broadcast {
+    border-left: 3px solid #fbbf24;
+    padding: 0 12px;
+    margin-bottom: 14px;
+    background: #fbbf240d;
+    border-radius: 0 12px 12px 0;
+  }
+  .broadcast .entry {
+    border: 0;
+  }
+  .pending {
+    display: grid;
+    justify-items: start;
+    padding: 12px 0;
+    gap: 4px;
+    font-size: 14px;
+  }
+  .pending strong {
+    color: #fbbf24;
+    font-size: 16px;
+  }
+  .pending button {
+    min-height: 44px;
+    color: var(--scanner-accent);
+    margin-top: 4px;
   }
 </style>

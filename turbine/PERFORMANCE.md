@@ -1,5 +1,69 @@
 # Receiver performance
 
+## Four generations of the P25 receiver on the M1
+
+On December 27, 2026, the Rust and assembly hybrid used **85.8% less CPU
+time than production Go** on the same busy 20 seconds of archived PSERN
+traffic. The initial port to Rust saved 2.6%. Adaptive scheduling and the
+NEON mixer together saved 60.5% of the first port's cost. The hybrid
+saved another 63.1% relative to optimized Rust. That final comparison
+includes the [shared channelizer and vocoder redesigns](m1/README.md).
+It measures the combined changes in the full receiver.
+
+| Build | CPU seconds, both runs | Mean CPU seconds | Mean CPU, one core | Peak RSS, MiB | p95 packet spacing error, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Production Go P25 | 19.780, 19.507 | 19.644 | 97.2% | 27.50–27.61 | 12.97–13.04 |
+| First Rust P25, `b7bb636` | 19.267, 19.002 | 19.135 | 95.3% | 8.34–8.42 | 9.32–9.84 |
+| Optimized Rust, `623b110` | 7.490, 7.624 | 7.557 | 37.7% | 8.14–8.17 | 9.62–9.89 |
+| Rust with ARM64 assembly, `m1-vocoder` | 2.774, 2.802 | 2.788 | 13.9% | 8.80–9.06 | 9.71–9.80 |
+
+Each of the eight runs decoded 796 valid control blocks, 308 grants and
+532 TDMA speech bursts. Seven talkgroups produced 38.60 seconds of audio
+including overlapping calls. All 965 packets matched on source, duration
+and Opus payload in order within each talkgroup. The observer found no
+sequence errors, reversed timestamps or logged UDP backlog drops.
+The audio digest was
+`9f601e39b199d3c00fafdcf662be31e2a2b9782a27f2ee9cdaf6800100c493bc`.
+
+The first run went down the table and the second went in reverse. Both
+live receivers remained in service. [measure.py](tools/measure.py) replayed
+239,992,832 signed IQ pairs at 12 MS/s with four configured control
+frequencies, debug logs and 24 kHz Opus streamed to loopback. Recording,
+uploads and metrics were disabled. Each process was paced in real time.
+CPU seconds sum user and system time across all receiver threads. The
+one-core column averages each run's CPU time divided by elapsed time.
+Speed ratios use mean CPU seconds. Call load and signal quality affect
+these measurements, so this short comparison does not predict the
+maximum number of live systems a host can support.
+
+| Archived receiver | Binary SHA-256 |
+| --- | --- |
+| Production Go, locally modified `11e83be` | `efaca259da2466af2da2fde69c6e4cedb6edc0414945714ba3cf770e4089561d` |
+| First Rust | `e220e7cbdb04de7c2ed9338e742025eaaf8b6051b6add427ad0a6a83cbec6ecd` |
+| Optimized Rust | `ba7782047b51f378c86e3b61a77fa8ab21c80b83d34ea62e9fd4fc5e77aafa3e` |
+| Hybrid | `939f7d145a7a854e7b400fa04b5578d3c35c563745e43dfa135e0eebee14856a` |
+
+### Single-call checks
+
+Each receiver also ran one eight-second replay per phase, using the
+12 MS/s fixtures from [voice.py](m1/tests/voice.py). These are separate
+workloads with one voice carrier and one control carrier.
+
+| Receiver | Phase I CPU seconds | Phase II CPU seconds | Phase I streamed seconds | Phase II streamed seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Go P25 | 4.203 | 4.228 | 6.96 | 7.32 |
+| First Rust | 3.456 | 3.527 | 7.02 | 7.36 |
+| Optimized Rust | 1.585 | 1.633 | 7.02 | 7.36 |
+| Hybrid | 0.539 | 0.661 | 7.02 | 7.36 |
+
+All four decoded 262 control blocks and 127 grants for Phase I and
+309 blocks and 206 grants for Phase II. The Go stream was shorter by
+60 ms and 40 ms respectively. In Phase I, the hybrid and earlier Rust
+streams also differed in encoded bytes despite matching duration and
+packet count. In a separate recording pass, **all four produced identical
+8 kHz PCM** for each phase, with 56,160 samples for Phase I and 58,880
+for Phase II. The stream differences did not appear in the recordings.
+
 ## ARM64 mixer benchmark
 
 On an Apple M1, NoraSector `623b110` used **32.5% less receiver CPU time**

@@ -1,4 +1,5 @@
 mod mcp;
+mod patches;
 mod recordings;
 mod signaling;
 mod storage;
@@ -52,6 +53,7 @@ struct Api {
     storage: storage::Storage,
     keys: Keys,
     recent_recordings: i32,
+    recording_retention: Option<chrono::Duration>,
     http: reqwest::Client,
 }
 
@@ -100,9 +102,11 @@ impl Keys {
 async fn authenticate(State(app): State<App>, req: Request, next: Next) -> Response {
     let h = req.headers();
     let allowed = match (req.method().as_str(), req.uri().path()) {
-        ("POST", "/recordings" | "/api/transcriptions") => Keys::matches(h, &app.keys.recording),
+        ("POST", "/recordings" | "/api/transcriptions" | "/api/patches") => {
+            Keys::matches(h, &app.keys.recording)
+        }
         ("POST", "/summary") => app.keys.admin(h) || Keys::matches(h, &app.keys.recording),
-        ("POST", "/sdp") | ("GET", "/api/talkers/aliases") => app.keys.may_read(h),
+        ("POST", "/sdp") | ("GET", "/api/talkers/aliases" | "/api/patches") => app.keys.may_read(h),
         ("GET", "/api/recordings/history") => app.keys.history_key(h) || app.keys.admin(h),
         ("GET", "/api/recordings/recent") => {
             app.keys.recordings(h) || Keys::matches(h, &app.keys.recording)
@@ -174,13 +178,23 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
         storage,
         keys,
         recent_recordings,
+        recording_retention: match number("RECORDING_RETENTION_DAYS", 0u16)? {
+            0 => None,
+            days => Some(chrono::Duration::days(days.into())),
+        },
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?,
     });
-    recordings::maintain_cache(state.clone());
+    recordings::maintain(state.clone());
     let mut router = Router::new()
         .route("/sdp", post(signaling::offer))
+        .route(
+            "/api/patches",
+            get(patches::list)
+                .post(patches::publish)
+                .layer(DefaultBodyLimit::max(16384)),
+        )
         .route(
             "/recordings",
             post(recordings::upload).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),

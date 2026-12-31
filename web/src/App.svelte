@@ -13,6 +13,7 @@
   import SpeakerReviewPage from './components/talkers/SpeakerReviewPage.svelte';
   import { getAppState } from './lib/state/app.svelte';
   import { getActivityState } from './lib/state/activity.svelte';
+  import { watchPatches } from './lib/state/patches.svelte';
   import { getIncidentsState } from './lib/state/incidents.svelte';
   import { getSummaryState } from './lib/state/summary.svelte';
   import { connect, disconnect, sendTune, setPriority, setCallbacks, getConnectionState } from './lib/webrtc/connection.svelte';
@@ -115,6 +116,10 @@
       clearInterval(reconcile);
       release();
     };
+  });
+
+  $effect(() => {
+    if (appState.connected && connectionState.dcConnected && activityState.visible) return watchPatches();
   });
 
   // When connected and data channel ready
@@ -341,10 +346,7 @@
   <!-- About modal -->
   <Modal bind:open={showAbout} title="About NoraSector">
     <div class="text-text-secondary text-sm space-y-3">
-      <p>
-        NoraSector is a web-based scanner for {region.name}. A software-defined radio
-        receives transmissions and streams them to your browser over WebRTC.
-      </p>
+      <p>NoraSector is an open-source radio scanner for {region.name}.</p>
       <SiteAbout />
       {#if support}
         <button

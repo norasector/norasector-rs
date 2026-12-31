@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 
 // Only the network, clock-independent radio events and platform media signals
 // are simulated. Exercise the real Svelte tree, controller and data handlers.
-async function openScanner(page: Page, blocked = false, preload = false) {
+async function openScanner(page: Page, blocked = false, preload = false, patches: () => object = () => []) {
   await page.addInitScript((blocked) => {
     localStorage.setItem('norasector:auto-connect', '1');
     localStorage.setItem('audioEnabled', 'false'); // Legacy pause must not silence auto-connect.
@@ -57,8 +57,15 @@ async function openScanner(page: Page, blocked = false, preload = false) {
         readyState = 'open';
         send(raw: string) {
           const tune = JSON.parse(raw);
+          if (tune.type !== 'tune_tgids') {
+            w.radio.command = tune;
+            return;
+          }
+          w.radio.tune = tune;
           w.radio.priority = tune.priority;
-          w.radio.event({ ...tune, type: 'channels_tuned' });
+          const reply = { ...tune, type: 'channels_tuned' };
+          if (w.tuneReplies) w.tuneReplies.push(reply);
+          else w.radio.event(reply);
         }
       })();
       addTransceiver() {}
@@ -115,6 +122,11 @@ async function openScanner(page: Page, blocked = false, preload = false) {
         presets: [{name: 'dispatch', label: 'Dispatch', tgids: {939: [205]}}],
       },
     };
+    else if (u.pathname === '/activity/last-seen') json = [
+      { system_id: 939, tgid: 205, last_seen_ms: 30000 },
+      { system_id: 939, tgid: 209, last_seen_ms: 150 * 3600000 },
+    ];
+    else if (u.pathname === '/api/patches') json = patches();
     else if (u.pathname === '/sdp') json = { type: 'answer', sdp: '' };
     else if (u.pathname === '/ice-servers') json = { iceServers: [{ urls: ['turn:example.invalid'] }] };
     else if (u.pathname.includes('/layers/')) json = {
@@ -129,11 +141,25 @@ async function openScanner(page: Page, blocked = false, preload = false) {
       json = [
         {
           id: 939,
+          name: 'Regional Radio (PSERN)',
           departments: {
             'Seattle Police': {
               channels: [
                 { name: 'Dispatch North', tgid: 205 },
                 { name: 'Dispatch East', tgid: 209 },
+              ],
+            },
+          },
+        },
+        {
+          id: 2508,
+          name: 'County Radio',
+          departments: {
+            'Transit Police': {
+              channels: [
+                { name: 'Transit Police Primary', tgid: 209 },
+                { name: 'Transit Dispatch', tgid: 205 },
+                { name: 'Airport Operations', tgid: 301 },
               ],
             },
           },
@@ -168,6 +194,391 @@ async function openScanner(page: Page, blocked = false, preload = false) {
 }
 const output = (page: Page) => page.evaluate(() => (window as any).radio.state());
 const event = (page: Page, data: object) => page.evaluate((d) => (window as any).radio.event(d), data);
+
+test('growing box rewinds a concurrent call, survives upload and goes live without retuning', async ({page}) => {
+  await page.addInitScript(() => localStorage.setItem('tunedChannels', JSON.stringify({939:[205,209]})));
+  await openScanner(page);
+  const start = Date.now() - 4300;
+  const call = {system_id:939, tgid:209, id:'east', start_ms:start, duration_ms:4300, live:true};
+  const north = { ...call, tgid: 205, id: 'north', start_ms: start + 400, duration_ms: 3900 };
+  const msg = (playing: object | null, request=1) => event(page, {
+    type:'now_playing',active_system_id:939,active_tgid:205,
+    replay:{request,calls:[north,call],playing}
+  });
+  const command = () => page.evaluate(() => (window as any).radio.command);
+  await msg(null,0);
+  const rows = page.locator('.channel .title > span');
+  const order = ['SPD North ›', 'SPD East ›'];
+  await expect(rows).toHaveText(order);
+  const box = page.getByRole('button',{name:/Replay SPD East from the beginning/});
+  await expect(box).toHaveText('0:04');
+  const original = await box.elementHandle();
+  const bounds = await box.boundingBox();
+  await box.tap();
+  expect(await command()).toEqual({type:'replay_live',channel:{system_id:939,tgid:209},id:'east',request:1});
+  await msg(null,0);
+  await expect(page.locator('.deck h1')).toHaveText('SPD East');
+  await expect(page.locator('.deck')).toContainText('Rewinding…');
+  await expect(page.locator('.channel.speaking')).toHaveCount(0);
+  await expect(page.locator('.channel.rewinding')).toContainText('SPD East');
+  call.duration_ms=6500;
+  await msg({...call,position_ms:2200,paused:false});
+  await expect(box).toHaveText('0:02');
+  await expect(page.locator('.deck')).toContainText('0:02 / 0:06');
+  await expect(page.locator('.deck')).toContainText('Live now · SPD North');
+  await page.getByRole('button',{name:'Pause',exact:true}).tap();
+  expect(await command()).toEqual({type:'pause_replay',paused:true});
+  await expect.poll(() => output(page)).toEqual([]);
+  await page.getByRole('button',{name:'Play',exact:true}).tap();
+  expect(await command()).toEqual({type:'pause_replay',paused:false});
+  call.live=false;
+  await msg({...call,position_ms:3800,paused:false});
+  await expect(box).toHaveAccessibleName(/saving$/);
+  await event(page,{type:'recordings_updated',system_id:939,tgid:209,recordings:[
+    {timestamp:new Date(start-110).toISOString(),file_url:'/new',length_ms:6500},
+  ]});
+  await expect(box).toHaveAccessibleName(/saved$/);
+  await expect(rows).toHaveText(order);
+  await expect(page.getByRole('button',{name:/SPD East recording/})).toHaveCount(0);
+  expect(await box.evaluate((el, before) => el === before, original)).toBe(true);
+  expect(await box.boundingBox()).toEqual(bounds);
+  await expect(page.locator('.deck h1')).toHaveText('SPD East');
+  await page.getByRole('button',{name:'Go live',exact:true}).tap();
+  expect(await command()).toEqual({type:'go_live'});
+  await msg(null);
+  await expect(rows).toHaveText(order);
+  await expect(box).toHaveCount(0);
+  await expect(page.getByRole('button',{name:/SPD East recording/})).toHaveCount(1);
+  await expect(page.locator('.deck h1')).toHaveText('SPD North');
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('an uploaded replay keeps the focused button and plays the saved file immediately', async ({ page }) => {
+  await openScanner(page);
+  const channel = { system_id: 939, tgid: 205 };
+  const call = { ...channel, id: 'north', start_ms: Date.now() - 9500, duration_ms: 9000, live: false };
+  const report = (calls: object[]) => event(page, {
+    type: 'now_playing', replay: { request: 0, calls, playing: null },
+  });
+  await report([call]);
+  const button = page.locator('.times button').first();
+  await expect(button).toHaveAccessibleName(/saving$/);
+  await button.focus();
+  const original = await button.elementHandle();
+  const recording = { timestamp: new Date(call.start_ms - 110).toISOString(), file_url: '/new', length_ms: 9000 };
+  await event(page, { type: 'recordings_updated', ...channel, recordings: [recording] });
+  await expect(button).toHaveAccessibleName(/SPD North recording/);
+  await expect(button).toBeFocused();
+  await button.press('Enter');
+  await expect(page.locator('audio').nth(1)).toHaveAttribute('src', '/new');
+  await report([]);
+  await event(page, { type: 'recordings_updated', ...channel, recordings: [recording] });
+  expect(await button.evaluate((el, before) => el === before, original)).toBe(true);
+  await expect(page.locator('.times button')).toHaveCount(2);
+  await expect(button.locator('.timer')).toHaveCount(0);
+});
+
+test('name sorting includes the pin alphabetically and latest activity puts it first', async ({ page }) => {
+  await page.addInitScript(() => localStorage.tunedChannels = JSON.stringify({ 939: [205, 209], 2508: [205] }));
+  await openScanner(page);
+  const sort = page.getByRole('combobox', { name: 'Sort channels by' });
+  const rows = page.locator('.channel .title > span');
+  const north = 'SPD North ›', east = 'SPD East ›', transit = 'Transit Dispatch ›';
+  await expect(sort).toHaveValue('latest');
+  await expect(rows).toHaveText([north, east, transit]);
+  await sort.selectOption({ label: 'Name' });
+  await expect(rows).toHaveText([east, north, transit]);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(sort).toHaveValue('name');
+  await expect(rows).toHaveText([east, north, transit]);
+  await expect(page.locator('.times button').first()).toBeVisible();
+  const call = { system_id: 2508, tgid: 205, id: 'transit', start_ms: Date.now(), duration_ms: 950, live: true };
+  await event(page, { type: 'now_playing', replay: { request: 0, calls: [call], playing: null } });
+  await expect(page.locator('.growing')).toHaveAccessibleName(/Transit Dispatch/);
+  await expect(rows).toHaveText([east, north, transit]);
+  const pin = page.locator('.channel').getByRole('button', { name: /Pin SPD North/ });
+  await pin.tap();
+  await expect(pin).toHaveAttribute('aria-pressed', 'true');
+  await expect(rows).toHaveText([east, north, transit]);
+  await sort.selectOption({ label: 'Latest transmission' });
+  await expect(rows).toHaveText([north, transit, east]);
+  await sort.selectOption({ label: 'Name' });
+  await expect(rows).toHaveText([east, north, transit]);
+  expect(await page.evaluate(() => (window as any).radio.priority)).toEqual({ system_id: 939, tgid: 205 });
+});
+
+test('rewind stays level when an empty row above fills and older files load', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.tunedChannels = JSON.stringify({ 939: [205, 209] });
+    localStorage['norasector:pin'] = '939:209';
+  });
+  await openScanner(page);
+  const north = { system_id: 939, tgid: 205, id: 'north', start_ms: Date.now() - 3200, duration_ms: 3200, live: true };
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 205,
+    replay: { request: 0, calls: [north], playing: null } });
+  const rows = page.locator('.channel');
+  await expect(rows.first()).toContainText('No recent recordings');
+  const box = rows.nth(1).locator('.growing');
+  const top = () => box.evaluate(el => el.getBoundingClientRect().top);
+  const y = await top();
+  await box.tap();
+  const recordings = [1, 2, 3, 4].map(i => ({
+    timestamp: new Date(Date.now() - i * 60000).toISOString(), file_url: '/older-' + i, length_ms: 4900,
+  }));
+  await event(page, { type: 'recordings_updated', system_id: 939, tgid: 209, recordings });
+  await event(page, { type: 'recordings_updated', system_id: 939, tgid: 205, recordings });
+  await expect(rows.first().locator('.times button')).toHaveCount(4);
+  await expect(rows.nth(1).locator('.times button')).toHaveCount(5);
+  expect(await top()).toBe(y);
+  expect(await box.evaluate(el => el.clientWidth / el.parentElement!.clientWidth)).toBeLessThan(0.45);
+});
+
+test('a new call moves the channel up during replay and a late upload leaves it there', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('tunedChannels', JSON.stringify({ 939: [205, 209] })));
+  await openScanner(page);
+  const start = Date.now() - 4300;
+  const east = { system_id: 939, tgid: 209, id: 'east', start_ms: start, duration_ms: 4300, live: true };
+  const north = { ...east, tgid: 205, id: 'north', start_ms: start + 500 };
+  const next = { ...east, id: 'next', start_ms: Date.now(), duration_ms: 240 };
+  const msg = (request: number, calls: object[], playing: object | null) => event(page, {
+    type: 'now_playing', active_system_id: 939, active_tgid: 205, replay: { request, calls, playing },
+  });
+  await msg(0, [north, east], null);
+  const rows = page.locator('.channel .title > span');
+  const order = ['SPD North ›', 'SPD East ›'];
+  await expect(rows).toHaveText(order);
+  const buttons = page.locator('.channel').filter({ hasText: 'SPD East' }).locator('.times button');
+  await buttons.first().tap();
+  await expect(rows).toHaveText(order);
+  const original = await buttons.first().elementHandle();
+  await msg(1, [north, next], { ...east, live: false, position_ms: 3200, paused: false });
+  await expect(rows).toHaveText(['SPD East ›', 'SPD North ›']);
+  await expect(buttons).toHaveText(['0:00', '0:03']);
+  await expect(buttons.nth(1)).toHaveAttribute('aria-current', 'true');
+  expect(await buttons.nth(1).evaluate((el, prior) => el === prior, original)).toBe(true);
+  await msg(1, [north, next], null);
+  await expect(page.locator('.deck h1')).toHaveText('SPD North');
+  await event(page, { type: 'recordings_updated', system_id: 939, tgid: 209, recordings: [
+    { timestamp: new Date(start).toISOString(), file_url: '/new', length_ms: east.duration_ms },
+  ] });
+  await expect(rows).toHaveText(['SPD East ›', 'SPD North ›']);
+  await expect(buttons).toHaveCount(2);
+  await expect(buttons.first()).toHaveAccessibleName(/Replay SPD East.*live/);
+  await expect(buttons.last()).toHaveAccessibleName(/SPD East recording/);
+  const nav = page.getByRole('navigation');
+  await nav.getByRole('button', { name: 'Recordings' }).tap();
+  await nav.getByRole('button', { name: 'Live' }).tap();
+  await expect(rows).toHaveText(['SPD East ›', 'SPD North ›']);
+});
+
+test('channel order follows call starts across systems, buffer expiry, uploads and pins', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('tunedChannels', JSON.stringify({ 939: [205, 209], 2508: [205] })));
+  await openScanner(page);
+  const start = Date.now() - 14000;
+  const east = { system_id: 939, tgid: 209, id: 'east', start_ms: start, duration_ms: 1600, live: true };
+  const transit = { ...east, system_id: 2508, tgid: 205, id: 'transit', start_ms: start + 100 };
+  const north = { ...east, tgid: 205, id: 'north', start_ms: start + 6300 };
+  const send = (calls: typeof east[], source = 42) => event(page, {
+    type: 'now_playing', active_system_id: 939, active_tgid: 209, active_source_id: source,
+    replay: { request: 0, calls, playing: null },
+  });
+  const save = (call: typeof east, skew: number) => event(page, {
+    type: 'recordings_updated', system_id: call.system_id, tgid: call.tgid,
+    recordings: [{ timestamp: new Date(call.start_ms + skew).toISOString(),
+      file_url: '/' + call.id, length_ms: call.duration_ms }],
+  });
+  const rows = page.locator('.channel .title > span');
+  const n = 'SPD North ›', e = 'SPD East ›', t = 'Transit Dispatch ›';
+  await expect(rows).toHaveText([n, e, t]);
+  await send([east]);
+  await expect(rows).toHaveText([e, n, t]);
+  await send([transit, east]);
+  await expect(rows).toHaveText([t, e, n]);
+  await send([{ ...east, duration_ms: 4800 }, { ...transit, live: false }], 77);
+  await expect(rows).toHaveText([t, e, n]);
+  await send([]);
+  await expect(rows).toHaveText([t, e, n]);
+  // The recorder clock can put the two saved timestamps in the opposite order.
+  await save(transit, -150);
+  await save({ ...east, duration_ms: 4800 }, 120);
+  await expect(rows).toHaveText([t, e, n]);
+  const pinEast = page.locator('.channel').getByRole('button', { name: 'Pin SPD East' });
+  await pinEast.tap();
+  await send([north]);
+  await expect(rows).toHaveText([e, n, t]);
+  await pinEast.tap();
+  await expect(rows).toHaveText([n, t, e]);
+  await send([{ ...north, start_ms: start - 5000, id: 'older' }]);
+  await expect(rows).toHaveText([n, t, e]);
+  await save({ ...east, start_ms: start + 10000, id: 'missed' }, 0);
+  await expect(rows).toHaveText([e, n, t]);
+});
+
+test('newer live and saved calls stay ahead of an older replay through out-of-order uploads', async ({ page }) => {
+  await openScanner(page);
+  const channel = { system_id: 939, tgid: 205 };
+  const start = Date.now() - 24000;
+  const original = { ...channel, id: 'original', start_ms: start, duration_ms: 7500, live: true };
+  const next = { ...channel, id: 'next', start_ms: start + 12000, duration_ms: 2800, live: true };
+  const playing = { ...original, live: false, position_ms: 4300, paused: false };
+  const send = (calls: object[], request = 1) => event(page, {
+    type: 'now_playing', active_system_id: 939, active_tgid: 205,
+    replay: { request, calls, playing: request ? playing : null },
+  });
+  const upload = (call: typeof original) => event(page, {
+    type: 'recordings_updated', ...channel,
+    recordings: [{ timestamp: new Date(call.start_ms - 100).toISOString(),
+      file_url: '/' + call.id, length_ms: call.duration_ms }],
+  });
+  await send([original], 0);
+  const buttons = page.locator('.times button');
+  await buttons.first().tap();
+  const control = await buttons.first().elementHandle();
+  await send([next]);
+  await expect(buttons.first()).toHaveAccessibleName(/Replay SPD North.*live/);
+  await expect(buttons.nth(1)).toHaveAttribute('aria-current', 'true');
+  await send([{ ...next, live: false }]);
+  await expect(buttons.first()).toHaveAccessibleName(/saving$/);
+  await upload(next);
+  await expect(buttons).toHaveCount(3);
+  await expect(buttons.first()).toHaveAccessibleName(/SPD North recording/);
+  await expect(buttons.nth(1)).toHaveText('0:04');
+  await send([]);
+  await upload({ ...next, id: 'newest', start_ms: start + 21000 });
+  await upload(original);
+  await expect(buttons).toHaveCount(4);
+  await expect(buttons.nth(2)).toHaveAccessibleName(/saved$/);
+  await expect(buttons.nth(2)).toHaveAttribute('aria-current', 'true');
+  await expect(buttons.nth(2)).toHaveText('0:04');
+  expect(await buttons.nth(2).evaluate((el, prior) => el === prior, control)).toBe(true);
+  await expect(page.locator('.deck')).toContainText('0:04 / 0:07');
+  await send([{ ...next, id: 'live', start_ms: Date.now() }]);
+  await expect(buttons).toHaveCount(5);
+  await expect(buttons.first()).toHaveAccessibleName(/live$/);
+  await expect(buttons.nth(3)).toHaveAttribute('aria-current', 'true');
+  await buttons.first().tap();
+  expect(await page.evaluate(() => (window as any).radio.command.id)).toBe('live');
+});
+
+test('rewind restores a paused scanner, ignores stale acknowledgments and yields to file playback', async ({page}) => {
+  await openScanner(page);
+  const call={id:'north',system_id:939,tgid:205,start_ms:Date.now(),duration_ms:720,live:true};
+  const msg=(request:number,playing:object|null)=>event(page,{type:'now_playing',active_tgid:205,
+    active_system_id:939,replay:{request,calls:[call],playing}});
+  await msg(0,null);
+  await page.getByRole('button',{name:'Pause',exact:true}).tap();
+  const box=page.locator('.times .growing');
+  await box.tap();
+  await expect.poll(()=>output(page)).toEqual(['live']);
+  await box.tap();
+  await msg(1,null);
+  await expect(page.locator('.deck')).toContainText('Rewinding…');
+  await msg(2,null);
+  await expect.poll(()=>output(page)).toEqual([]);
+  await box.tap();
+  await page.getByRole('button',{name:/SPD North recording/}).first().tap();
+  expect(await page.evaluate(()=>(window as any).radio.command)).toEqual({type:'go_live'});
+  await expect.poll(()=>output(page)).toEqual(['clip']);
+  await msg(3,{...call,paused:false,position_ms:500});
+  await expect(page.locator('.deck')).toContainText('Earlier call');
+});
+
+test('live replay progress moves between tuner updates, freezes on pause and resets on restart', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await openScanner(page);
+  await page.clock.pauseAt(now + 3000);
+  const call = { id: 'north', system_id: 939, tgid: 205, start_ms: now, duration_ms: 4000, live: true };
+  const report = (position_ms: number, paused = false) => event(page, {
+    type: 'now_playing', active_system_id: 939, active_tgid: 205,
+    replay: { request: 1, calls: [call], playing: { ...call, position_ms, paused } },
+  });
+  await event(page, { type: 'now_playing', replay: { request: 0, calls: [call], playing: null } });
+  const button = page.locator('.times .growing');
+  const progress = () => button.locator('.played').evaluate(el => new DOMMatrix(getComputedStyle(el).transform).a);
+  await button.dispatchEvent('click');
+  await page.clock.runFor(150);
+  expect(await progress()).toBe(0);
+  await report(800);
+  await page.clock.runFor(320);
+  const mid = await progress();
+  await page.clock.runFor(160);
+  const later = await progress();
+  expect(later).toBeGreaterThan(mid + 0.015);
+  expect(later).toBeCloseTo(1280 / 4480, 2);
+  call.duration_ms = 4560;
+  await report(1280);
+  expect(await progress()).toBeCloseTo(later, 2);
+  await page.clock.runFor(200);
+  expect(await progress()).toBeGreaterThan(later);
+  await page.getByRole('button', { name: 'Pause', exact: true }).dispatchEvent('click');
+  const paused = await progress();
+  await page.clock.runFor(400);
+  expect(await progress()).toBe(paused);
+  await report(1480, true);
+  await page.clock.runFor(500);
+  await page.getByRole('button', { name: 'Play', exact: true }).dispatchEvent('click');
+  call.live = false;
+  await report(1480);
+  await page.clock.runFor(350);
+  expect(await progress()).toBeCloseTo(1830 / 4560, 2);
+  await page.clock.runFor(1200);
+  const stale = await progress();
+  await page.clock.runFor(500);
+  expect(await progress()).toBe(stale);
+  expect(stale).toBeLessThan(0.6);
+  await button.dispatchEvent('click');
+  expect(await progress()).toBe(0);
+  await report(3000);
+  expect(await progress()).toBe(0);
+  await event(page, { type: 'now_playing', replay: { request: 2, calls: [call],
+    playing: { ...call, position_ms: call.duration_ms, paused: false } } });
+  await page.clock.runFor(350);
+  expect(await progress()).toBe(1);
+  await page.getByRole('button', { name: 'Go live', exact: true }).dispatchEvent('click');
+  await expect(page.locator('.times .played')).toHaveCount(0);
+});
+
+test('reduced motion keeps live replay progress on the reported position', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openScanner(page);
+  const call = { id: 'north', system_id: 939, tgid: 205, start_ms: Date.now(), duration_ms: 4000, live: true };
+  await event(page, { type: 'now_playing', replay: { request: 0, calls: [call], playing: null } });
+  await page.locator('.times .growing').tap();
+  await event(page, { type: 'now_playing', replay: { request: 1, calls: [call],
+    playing: { ...call, position_ms: 1000, paused: false } } });
+  const positions = await page.locator('.times .played').evaluate(async el => {
+    const frames: number[] = [];
+    for (let n = 0; n < 8; n++) {
+      await new Promise(requestAnimationFrame);
+      frames.push(new DOMMatrix(getComputedStyle(el).transform).a);
+    }
+    return [...new Set(frames)];
+  });
+  expect(positions).toEqual([0.25]);
+});
+
+test('desktop Blotter opens after a deploy without requesting an obsolete panel script', async ({ page }) => {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await openScanner(page);
+  await page.route('**/*SummaryPanel*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }));
+  const send = (text: string) => event(page, {
+    type: 'summary_updated',
+    summaries: [{ system_id: 939, group_name: 'Seattle', summary: text, created_at: new Date().toISOString() }],
+  });
+  await send('**First report**');
+  await page.getByRole('navigation').getByRole('button', { name: 'Blotter' }).click();
+  const panel = page.locator('[data-tour="summary-panel"]');
+  await expect(panel.locator('strong')).toHaveText('First report');
+  await expect(panel.locator('strong')).toBeInViewport();
+  await send('**Updated report**');
+  await expect(panel.locator('strong')).toHaveText('Updated report');
+  await page.getByRole('navigation').getByRole('button', { name: 'Live' }).click();
+  await page.getByRole('button', { name: 'NoraSector menu' }).click();
+  await page.getByRole('button', { name: 'Blotter · Radio summaries' }).click();
+  await expect(panel.locator('strong')).toHaveText('Updated report');
+  expect(await output(page)).toEqual(['live']);
+});
 
 test('summaries open directly from mobile navigation without interrupting live audio', async ({ page }) => {
   await openScanner(page);
@@ -217,7 +628,8 @@ test('live → silence → playable recording → transcript during replay', asy
   const top = () => page.locator('.times button').first().evaluate(el => el.getBoundingClientRect().top);
   const liveTop = await top();
   await event(page, { type: 'activity', activity: {} });
-  await expect(page.locator('.deck .status')).toHaveText('Scanning');
+  await expect(page.locator('.deck .status')).toHaveText('Last heard');
+  await expect(page.locator('.deck h1')).toHaveText('SPD North');
   await expect(page.locator('.deck')).not.toContainText('Waiting for recording');
   expect(await top()).toBe(liveTop);
   const recording = {
@@ -299,7 +711,10 @@ test('the base scanner has neutral About content and no donation prompts', async
   await page.getByRole('button', { name: 'NoraSector menu' }).tap();
   await expect(page.getByRole('button', { name: /Support NoraSector/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'About', exact: true }).tap();
-  await expect(page.getByRole('link', { name: /Get the source/ })).toBeVisible();
+  const about = page.getByRole('dialog', { name: 'About NoraSector' });
+  await expect(about).toContainText('open-source radio scanner for Test region');
+  await expect(about).toContainText('Turbine');
+  await expect(about.getByRole('link', { name: /Get the source/ })).toHaveAttribute('href', 'https://github.com/norasector/norasector-rs');
   await expect(page.getByRole('button', { name: /Support NoraSector/ })).toHaveCount(0);
 });
 
@@ -320,6 +735,54 @@ test('a site article opens from the menu without appearing on Live or interrupti
   await expect(post).toHaveURL(feature.url);
   await post.close();
   expect(await output(page)).toEqual(['live']);
+});
+
+test('Channels hides quiet groups after seven days, remembers the override and restores live traffic', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  await openScanner(page);
+  const channels = page.getByRole('button', { name: 'Channels', exact: true });
+  await channels.tap();
+  const show = page.getByRole('checkbox', { name: /Show channels with no traffic/ });
+  const groups = page.locator('.department');
+  await expect(show).not.toBeChecked();
+  await page.clock.setFixedTime(now + 18 * 3600000);
+  await expect(groups).toHaveText([/Seattle Police\s*2/]);
+  await page.clock.setFixedTime(now + 18 * 3600000 + 1000);
+  await expect(groups).toHaveText([/Seattle Police\s*1/]);
+  await page.getByRole('searchbox').fill('Transit Dispatch');
+  await expect(groups).toHaveCount(0);
+  await expect(page.getByText(/No matching channels had traffic/)).toBeVisible();
+  await show.check();
+  await expect(page.locator('.tune')).toContainText('No traffic in 7 days');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await channels.tap();
+  await expect(show).toBeChecked();
+  await expect(groups).toHaveText([/Seattle Police\s*2/, /Transit Police\s*3/]);
+  await show.uncheck();
+  await expect(groups).toHaveCount(1);
+  const transit = { system_id: 2508, tgid: 205, last_seen_ms: 40 };
+  await event(page, { type: 'activity', activity: { 2508: { 205: transit } } });
+  await expect(groups).toHaveText([/Seattle Police\s*2/, /Transit Police\s*1/]);
+  await groups.last().tap();
+  await expect(page.locator('.tune')).toContainText('Transit Dispatch');
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+});
+
+test('Channels distinguishes an empty activity window from an unavailable one', async ({ page }) => {
+  await openScanner(page);
+  let failed = false;
+  await page.route('**/activity/last-seen', route => route.fulfill({ status: failed ? 503 : 200, json: [] }));
+  for (failed of [false, true]) {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: 'Channels', exact: true }).tap();
+    if (!failed) {
+      await expect(page.getByText(/No matching channels had traffic/)).toBeVisible();
+      await expect(page.locator('.department')).toHaveCount(0);
+    } else {
+      await expect(page.locator('.department')).toHaveCount(2);
+    }
+  }
 });
 
 test('channel search, pin and history survive a reload without interrupting live audio', async ({ page }) => {
@@ -762,6 +1225,370 @@ test('Live catches a missed recording without waiting for a transcript or a relo
   await expect(page.locator('audio').nth(1)).toHaveAttribute('src', '/new');
 });
 
+test('priority broadcast identifies its origin, keeps pins and respects pause and replay', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.addInitScript(() => { localStorage['norasector:pin'] = '939:205'; });
+  await openScanner(page);
+  const deck = page.locator('.deck');
+  const notice = { type: 'activity', activity: {}, active_system_id: 939, active_tgid: 209,
+    active_source_id: 42, priority_broadcast: true };
+  await event(page, notice);
+  await expect(deck).toContainText('Priority broadcast');
+  await expect(deck.locator('h1')).toHaveText('SPD East');
+  await expect(deck.locator('[aria-pressed]')).toHaveCount(0);
+  expect(await deck.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap();
+  await tap('Pause');
+  await event(page, { ...notice, active_source_id: 77 });
+  await expect(deck).toContainText('Paused');
+  await expect(page.locator('audio').first()).toHaveJSProperty('muted', true);
+  await tap('Play');
+  await page.locator('.times button').first().tap();
+  await event(page, notice);
+  await expect.poll(() => output(page)).toEqual(['clip']);
+  await expect(deck).toContainText('Replay');
+  await tap('Go live');
+  await event(page, { ...notice, active_tgid: 205, priority_broadcast: false });
+  await expect(deck.locator('h1')).toHaveText('SPD North');
+  await expect(deck).not.toContainText('Priority broadcast');
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+  expect(await page.evaluate(() => localStorage['norasector:pin'])).toBe('939:205');
+  const clip = { file_url: '/new', timestamp: new Date().toISOString(), length_ms: 4000,
+    speakers: [{ src: 42, pos: 0, priority_broadcast: true }] };
+  await page.route('**/recordings/s939c209*', route => route.fulfill({ json: { 939: { 209: [clip] } } }));
+  await page.getByRole('button', { name: /Last priority broadcast · SPD East/ }).tap();
+  await expect(page.locator('.entry .record').first()).toContainText('Priority broadcast');
+});
+
+test('last priority broadcast waits for an untuned upload and leaves older alerts alone', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await openScanner(page);
+  const at = Date.now();
+  const alert = { timestamp: new Date(at - 1500).toISOString(), file_url: '/new', length_ms: 10500,
+    speakers: [{ src: 42, pos: 0, priority_broadcast: true }], transcription: 'New dispatch alert' };
+  const older = { ...alert, timestamp: new Date(at - 600000).toISOString(),
+    transcription: 'Previous dispatch alert', file_url: '/initial' };
+  let requests = 0;
+  await page.route('**/recordings/s939c209*', route => route.fulfill({
+    json: { 939: { 209: ++requests === 1 ? [older] : [alert, older] } },
+  }));
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 209, priority_broadcast: true });
+  await page.getByRole('button', { name: /Last priority broadcast · SPD East/ }).tap();
+  const focus = page.getByRole('region', { name: 'Last priority broadcast' });
+  await expect(focus).toContainText('Waiting for the recording');
+  await expect(focus).not.toContainText('Previous dispatch alert');
+  await expect(focus).toContainText('New dispatch alert', { timeout: 8000 });
+  await expect(page.getByText('New dispatch alert')).toHaveCount(1);
+  await expect(focus.locator('.record')).toBeInViewport();
+  expect(await focus.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await output(page)).toEqual(['live']);
+  await focus.locator('.record').tap();
+  await expect.poll(() => output(page)).toEqual(['clip']);
+  await expect(page.locator('.player')).toContainText('Replay · SPD East');
+  await expect(focus.getByRole('link')).toHaveAttribute('href', '/new');
+  await page.getByRole('button', { name: /Play oldest first/ }).tap();
+  const replay = page.locator('audio').nth(1);
+  await expect(replay).toHaveAttribute('src', '/initial');
+  await page.evaluate(() => (window as any).radio.finish());
+  await expect(replay).toHaveAttribute('src', '/new');
+  await page.evaluate(() => (window as any).radio.finish());
+  await expect.poll(() => output(page)).toEqual(['live']);
+  await page.getByLabel('Recording channel').selectOption('939:205');
+  await expect(focus).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+});
+
+test('last priority broadcast finds the heard call beyond the first history page and keeps it on forward', async ({ page }) => {
+  await openScanner(page);
+  const at = Date.now();
+  const notice = { type: 'now_playing', active_system_id: 939, active_tgid: 205, priority_broadcast: true };
+  await event(page, notice);
+  await event(page, { ...notice, priority_broadcast: false });
+  // The shortcut was left on screen while this channel received more calls.
+  await page.clock.setFixedTime(at + 3600000);
+  const newer = Array.from({ length: 500 }, (_, i) => ({
+    timestamp: new Date(at + 3600000 - i * 6000).toISOString(), file_url: '/later-' + i,
+    length_ms: 5000, transcription: 'Later call ' + i,
+    speakers: [{ src: 42, pos: 0, priority_broadcast: i === 0 }],
+  }));
+  const heard = { timestamp: new Date(at - 13500).toISOString(), file_url: '/new', length_ms: 22440,
+    speakers: [{ src: 7, pos: 0 }, { src: 42, pos: 11.68, priority_broadcast: true }], transcription: 'Heard announcement' };
+  await page.route('**/recordings/s939c205*', route => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'));
+    return route.fulfill({ json: { 939: { 205: offset < 500 ? newer.slice(offset, offset + 250) : [heard] } } });
+  });
+  await page.getByRole('button', { name: /Last priority broadcast/ }).tap();
+  const focus = page.getByRole('region', { name: 'Last priority broadcast' });
+  await expect(focus).toContainText('Heard announcement');
+  await expect(page.locator('.record').first()).toContainText('Heard announcement');
+  await expect(page.locator('.record').nth(1)).toContainText('Later call 0');
+  await page.goBack();
+  await expect(focus).toHaveCount(0);
+  await event(page, notice);
+  await page.goForward();
+  await expect(focus).toContainText('Heard announcement');
+  await page.getByLabel('Time window').selectOption({ label: 'Last 5 min' });
+  await expect(focus).toHaveCount(0);
+});
+
+test('a missing priority recording has a bounded wait, error feedback and a working retry', async ({ page }) => {
+  await openScanner(page);
+  const at = Date.now();
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 209, priority_broadcast: true });
+  await page.clock.setFixedTime(at + 180000);
+  let calls = 0;
+  const clip = { file_url: '/new', timestamp: new Date(at - 1500).toISOString(), length_ms: 8000,
+    speakers: [{ src: 42, pos: 0, priority_broadcast: true }], transcription: 'Recovered broadcast' };
+  await page.route('**/recordings/s939c209*', route => {
+    if (++calls === 1) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: { 939: { 209: calls === 2 ? [] : [clip] } } });
+  });
+  await page.getByRole('button', { name: /Last priority broadcast/ }).tap();
+  const focus = page.getByRole('region', { name: 'Last priority broadcast' });
+  await focus.getByRole('button', { name: /Retry/ }).tap();
+  await expect(focus).toContainText('isn’t in recent recordings');
+  await focus.getByRole('button', { name: 'Check again' }).tap();
+  await expect(focus).toContainText('Recovered broadcast');
+  await expect(page.getByText('No recordings found in this window.')).toHaveCount(0);
+});
+
+test('a priority shortcut offers only its live replay and picks up the saved clip from the tuner', async ({ page }) => {
+  await openScanner(page);
+  const now = Date.now();
+  const call = { system_id: 939, tgid: 205, id: 'alert', start_ms: now - 500, duration_ms: 500, live: true };
+  const notice = { type: 'now_playing', active_system_id: 939, active_tgid: 205, priority_broadcast: true };
+  await event(page, { ...notice, replay: { request: 0, calls: [call], playing: null } });
+  await page.getByRole('button', { name: /Last priority broadcast/ }).tap();
+  const focus = page.getByRole('region', { name: 'Last priority broadcast' });
+  await focus.getByRole('button', { name: /Replay from start/ }).tap();
+  expect(await page.evaluate(() => (window as any).radio.command)).toMatchObject({ type: 'replay_live', id: 'alert' });
+  await event(page, { ...notice, priority_broadcast: false,
+    replay: { request: 1, calls: [{ ...call, id: 'other' }], playing: null } });
+  await expect(focus).toContainText('Waiting for the recording');
+  await event(page, { type: 'recordings_updated', system_id: 939, tgid: 205,
+    recordings: [{ file_url: '/new', timestamp: new Date(now - 1700).toISOString(), length_ms: 10000,
+      transcription: 'Saved priority audio', speakers: [{ src: 42, pos: 0, priority_broadcast: true }] }] });
+  await expect(focus).toContainText('Saved priority audio');
+  await expect(page.getByText('Saved priority audio')).toHaveCount(1);
+});
+
+test('citywide priority recordings keep their original dispatch channel after the patch ends', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  // The open-source site's default audience is empty. Supply the same site
+  // configuration as the dispatch fixture without putting it in the app.
+  await page.route('**/src/site.json*', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: 'export default {"citywideDispatch":{"939":[203,205,207,209]}}',
+  }));
+  await openScanner(page);
+  const start = Date.now() - 1200;
+  const patch = { origin: 209, members: [203, 205, 207] };
+  const recording = (n: number, broadcast_patch?: typeof patch) => ({
+    timestamp: new Date(start - n * 5000).toISOString(), length_ms: 14120, file_url: n ? '/old' + n : '/new',
+    speakers: [{ src: 77, pos: 0, priority_broadcast: true, broadcast_patch }, { src: 42, pos: 11.76 }],
+    transcription: 'Dispatch announcement',
+  });
+  const copies = [
+    recording(0, patch),
+    recording(1, { origin: 209, members: [205, 207] }),
+    recording(2),
+    recording(3, { origin: 999, members: [203, 205, 207, 209] }),
+  ];
+  await event(page, { type: 'recordings_updated', system_id: 939, tgid: 205, recordings: copies });
+  const north = page.locator('.channel').filter({ hasText: 'SPD North' });
+  await north.locator('.times button').first().tap();
+  const deck = page.locator('.deck');
+  await expect(deck.locator('h1')).toHaveText('SPD North');
+  await expect(deck).toContainText('Citywide priority broadcast');
+  await expect(deck).toContainText('Originated on SPD East');
+  await page.getByRole('button', { name: 'Go live' }).tap();
+  await north.locator('.title').tap();
+  const rows = page.locator('.record');
+  await expect(rows.first()).toContainText('SPD North');
+  await expect(rows.first()).toContainText('Citywide priority broadcast');
+  await expect(rows.first()).toContainText('Originated on SPD East');
+  await expect(rows.filter({ hasText: 'Citywide' })).toHaveCount(1);
+  for (const row of [rows.nth(1), rows.nth(2), rows.nth(3)]) {
+    await expect(row).toContainText('Priority broadcast');
+    await expect(row).not.toContainText('Originated on');
+  }
+  await rows.first().tap();
+  await expect(page.locator('.player')).toContainText('Replay · SPD North');
+  await expect(rows.first()).toContainText('Originated on SPD East');
+  expect(await rows.first().evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+});
+
+test('the menu lists every patch once and only tunes a channel on request', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.addInitScript(() => { localStorage['norasector:pin'] = '939:205'; });
+  await openScanner(page, false, false, () => [
+    { system_id: 939, supergroup: 209, members: [205] },
+    { system_id: 2508, supergroup: 209, members: [205, 301] },
+  ]);
+  const entry = page.getByRole('button', { name: 'Active patches' });
+  await expect(entry).toHaveCount(0);
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await expect(entry).toContainText('2');
+  await entry.tap();
+  const panel = page.getByRole('dialog', { name: 'Active patches' });
+  await expect(panel.getByRole('region')).toHaveCount(2);
+  await expect(panel.getByRole('listitem')).toHaveCount(5);
+  const police = panel.getByRole('region', { name: 'Patch on SPD East' });
+  await expect(police).toContainText('PSERN · 2 channels');
+  await expect(police.getByRole('listitem').filter({ hasText: 'SPD North' })).toContainText('Tuned');
+  const transit = panel.getByRole('region', { name: 'Patch on Transit Police Primary' });
+  await expect(transit).toContainText('County Radio · 3 channels');
+  await expect(transit.getByRole('button')).toHaveCount(3);
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const selections = () => page.evaluate(() => JSON.parse(localStorage.tunedChannels));
+  expect(await selections()).toEqual({ 939: [205] });
+  expect(await output(page)).toEqual(['live']);
+  await transit.getByRole('button', { name: 'Tune to Transit Dispatch' }).tap();
+  await expect(transit.getByRole('listitem').filter({ hasText: 'Transit Dispatch' })).toContainText('Tuned');
+  await expect.poll(selections).toEqual({ 939: [205], 2508: [205] });
+  await expect(police.getByRole('button')).toHaveCount(1);
+  expect(await page.evaluate(() => localStorage['norasector:pin'])).toBe('939:205');
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('air held is visible through silence, ages and clears independently of priority audio', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 710 });
+  await page.clock.install();
+  const mark = { system_id: 939, tgid: 205, age_ms: 84000, remaining_ms: 16000 };
+  const patch = { system_id: 939, supergroup: 209, members: [205] };
+  await openScanner(page, false, false, () => ({ patches: [patch], air_held: [mark] }));
+  const deck = page.locator('.deck');
+  const badge = page.locator('.channel .air-held');
+  await expect(deck).toContainText('Scanning');
+  await expect(deck).toContainText('SPD North · Air held');
+  await expect(badge).toContainText(/Air held · 1:2[45]/);
+  await expect(page.locator('.channel .patch')).toContainText('SPD East');
+  await page.clock.fastForward(2000);
+  await expect(badge).toContainText(/Air held · 1:2[67]/);
+  const packet = { type: 'activity', activity: {}, active_system_id: 939, active_tgid: 205 };
+  await event(page, packet);
+  await expect(deck.locator('h1')).toHaveText('SPD North');
+  await expect(deck.locator('.air-held')).toHaveText(/^\s*Air held/);
+  expect(await deck.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight)).toBe(true);
+  await event(page, { ...packet, active_tgid: 209, priority_broadcast: true });
+  await expect(deck).toContainText('Priority broadcast');
+  await expect(deck.locator('h1')).toHaveText('SPD East');
+  await expect(deck).toContainText('SPD North · Air held');
+  await event(page, { type: 'activity', activity: {} });
+  await page.getByRole('button', { name: 'Channels', exact: true }).tap();
+  await page.getByRole('searchbox').fill('SPD North');
+  await expect(page.locator('.tune .air-held')).toContainText('Air held');
+  await page.route('**/api/patches*', route => route.fulfill({ status: 503 }));
+  await page.clock.fastForward(4500);
+  await expect(page.locator('.air-held')).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('air held expires between polls without changing another system or interrupting replay', async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => { localStorage.tunedChannels = JSON.stringify({939:[205],2508:[205]}); });
+  await openScanner(page, false, false, () => ({
+    patches: [], air_held: [{system_id:939,tgid:205,age_ms:30000,remaining_ms:1900}],
+  }));
+  await expect(page.locator('.channel .air-held')).toHaveCount(1);
+  await expect(page.locator('.channel').filter({ hasText: 'Transit Dispatch' })).not.toContainText('Air held');
+  await page.locator('.times button').first().tap();
+  await expect(page.locator('.deck')).not.toContainText('Air held');
+  await page.clock.fastForward(2700);
+  await expect(page.locator('.channel .air-held')).toHaveCount(0);
+  expect(await output(page)).toEqual(['clip']);
+});
+
+test('the patch overview updates during replay and distinguishes an outage from an empty list', async ({ page }) => {
+  await page.clock.install();
+  await openScanner(page);
+  async function nextPoll() {
+    // Even a quiet tuner keeps sending activity while the patches API is down.
+    await event(page, { type: 'activity', activity: {} });
+    await page.clock.fastForward(4500);
+  }
+  await page.locator('.times button').first().tap();
+  await expect.poll(() => output(page)).toEqual(['clip']);
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await page.getByRole('button', { name: 'Active patches' }).tap();
+  const panel = page.getByRole('dialog', { name: 'Active patches' });
+  await expect(panel).toContainText('No active patches reported');
+  await page.route('**/api/patches*', route => route.fulfill({
+    json: [{ system_id: 2508, supergroup: 209, members: [205, 301] }],
+  }));
+  await nextPoll();
+  await expect(panel).toContainText('Airport Operations');
+  await page.route('**/api/patches*', route => route.fulfill({ status: 503 }));
+  await nextPoll();
+  await expect(panel).toContainText('Patch status is unavailable');
+  await expect(panel.getByRole('listitem')).toHaveCount(0);
+  await page.unroute('**/api/patches*');
+  await nextPoll();
+  await expect(panel).toContainText('No active patches reported');
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveCount(0);
+  expect(await output(page)).toEqual(['clip']);
+  expect(await page.evaluate(() => (window as any).radio.connections)).toBe(1);
+});
+
+test('a live patch shows both names without retuning and clears during silence', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.clock.install();
+  let linked = false;
+  await openScanner(page, false, false, () => linked ? [{ system_id: 939, supergroup: 209, members: [205] }] : []);
+  const badge = page.locator('.channel .patch');
+  await expect(badge).toHaveCount(0);
+  linked = true;
+  await page.clock.fastForward(5000);
+  await expect(badge).toHaveText('Patched with SPD East');
+  const activity = { 939: {
+    205: { system_id: 939, tgid: 205, source_id: 42, last_seen_ms: 20 },
+    209: { system_id: 939, tgid: 209, source_id: 42, last_seen_ms: 20 },
+  } };
+  await event(page, { type: 'activity', active_system_id: 939, active_tgid: 205, activity });
+  await expect(page.locator('.deck h1')).toHaveText('SPD North');
+  await expect(page.locator('.deck .patch')).toHaveText('Patched with SPD East');
+  await expect(page.getByRole('button', { name: /Tune to SPD East/ })).toHaveCount(0);
+  expect(await page.locator('.deck').evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+  await event(page, { type: 'activity', activity: {} });
+  await page.getByRole('button', { name: 'Channels', exact: true }).tap();
+  await page.getByRole('searchbox').fill('SPD East');
+  await expect(page.locator('.tune .patch')).toHaveText('Patched with SPD North');
+  linked = false;
+  await page.clock.fastForward(5000);
+  await expect(page.locator('.patch')).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(localStorage.tunedChannels))).toEqual({ 939: [205] });
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('a patch heard on two tuned channels counts once and stale status is discarded', async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => { localStorage.tunedChannels = JSON.stringify({ 939: [205, 209] }); });
+  await openScanner(page, false, false, () => [{ system_id: 939, supergroup: 209, members: [205] }]);
+  await expect(page.locator('.channel .patch')).toHaveCount(2);
+  const packet = { type: 'activity', active_system_id: 939, active_tgid: 209, activity: { 939: {
+    205: { system_id: 939, tgid: 205, source_id: 42, last_seen_ms: 20 },
+    209: { system_id: 939, tgid: 209, source_id: 42, last_seen_ms: 20 },
+  } } };
+  await event(page, packet);
+  await expect(page.locator('.deck .patch')).toHaveText('Patched with SPD North');
+  await expect(page.locator('.deck .concurrent, .channel.busy')).toHaveCount(0);
+  // A member can still receive a separate call while the link is announced.
+  packet.activity[939][205].source_id = 88;
+  await event(page, packet);
+  await expect(page.locator('.deck .concurrent')).toHaveText('Also active · SPD North');
+  packet.activity[939][205].source_id = 42;
+  await event(page, packet);
+  await expect(page.locator('.deck .concurrent')).toHaveCount(0);
+  await page.route('**/api/patches*', route => route.fulfill({ status: 503 }));
+  await page.clock.fastForward(5000);
+  await expect(page.locator('.patch')).toHaveCount(0);
+  await event(page, packet);
+  await expect(page.locator('.deck .concurrent')).toHaveText('Also active · SPD North');
+});
+
 test('live channel and speaker follow the forwarded audio during overlapping calls', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.tunedChannels = JSON.stringify({ 939: [205, 209] });
@@ -789,8 +1616,91 @@ test('live channel and speaker follow the forwarded audio during overlapping cal
   await send(209);
   await expect(speaker).toHaveText('#88');
   await event(page, { type: 'activity', activity: {} });
-  await expect(speaker).toHaveCount(0);
+  await expect(speaker).toHaveText('#88');
+  await expect(page.locator('.deck .status')).toHaveText('Last heard');
   await expect(page.locator('.channel.speaking')).toHaveCount(0);
+});
+
+test('last speaker stays through short gaps and expires three seconds after the latest call', async ({ page }) => {
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  await page.addInitScript(() => localStorage.setItem('tunedChannels', JSON.stringify({ 939: [205, 209] })));
+  await openScanner(page);
+  await page.clock.pauseAt(now + 3000);
+  const send = (tgid = 0, source = 0) => event(page, {
+    type: 'now_playing', active_system_id: tgid ? 939 : 0, active_tgid: tgid, active_source_id: source,
+  });
+  const status = page.locator('.deck .status');
+  const title = page.locator('.deck h1');
+  const badge = page.locator('.deck .speakers button');
+  const row = page.locator('.channel .radio');
+  const subtitle = page.locator('.player .details small');
+  await send(205, 42);
+  await expect(badge).toHaveText('North Dispatch');
+  const original = await badge.elementHandle();
+  await send();
+  await page.clock.runFor(750);
+  await expect(status).toHaveText('Last heard');
+  await expect(title).toHaveText('SPD North');
+  await expect(subtitle).toHaveText('SPD North · Last heard');
+  await expect(row).toHaveText('North Dispatch');
+  expect(await badge.evaluate((node, prior) => node === prior, original)).toBe(true);
+  await expect(page.locator('.channel.speaking')).toHaveCount(0);
+  await send(209, 88);
+  await expect(status).toHaveText('On air');
+  await expect(title).toHaveText('SPD East');
+  await expect(subtitle).toHaveText('SPD East');
+  await expect(badge).toHaveText('#88');
+  await expect(row).toHaveText('#88');
+  await page.clock.runFor(200);
+  await send();
+  await page.clock.runFor(2200);
+  await send(); // Idle reports must not restart the timeout.
+  await page.clock.runFor(799);
+  await expect(status).toHaveText('Last heard');
+  await expect(badge).toHaveText('#88');
+  await expect(row).toHaveText('#88');
+  await page.clock.runFor(1);
+  await expect(status).toHaveText('Scanning');
+  await expect(subtitle).toHaveText(/^Scanning/);
+  await expect(title).toHaveCount(0);
+  await expect(row).toHaveCount(0);
+  await expect(badge).toHaveCount(0);
+});
+
+test('last speaker stays on a single channel when the audio outlasts its ID', async ({ page }) => {
+  await openScanner(page);
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 205, active_source_id: 77 });
+  await page.evaluate(() => ((window as any).radio.level = 1));
+  await expect(page.locator('.waveform path')).toHaveAttribute('d', fullPeak);
+  await event(page, { type: 'now_playing', active_tgid: 0 });
+  await expect(page.locator('.deck .speakers')).toHaveText('#77');
+  await page.evaluate(() => ((window as any).radio.level = 0));
+  await expect(page.locator('.deck .status')).toHaveText('Last heard');
+  await expect(page.locator('.deck .speakers')).toHaveText('#77');
+  await expect(page.locator('.channel .radio')).toHaveText('#77');
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 205, active_source_id: 0 });
+  await expect(page.locator('.deck .status')).toHaveText('On air');
+  await expect(page.locator('.deck .speakers')).toHaveCount(0);
+  await expect(page.locator('.channel .radio')).toHaveCount(0);
+});
+
+test('a busy channel cannot replace the last speaker during the end of another call', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('tunedChannels', JSON.stringify({ 939: [205, 209] })));
+  await openScanner(page);
+  await event(page, { type: 'now_playing', active_system_id: 939, active_tgid: 205, active_source_id: 77 });
+  await page.evaluate(() => ((window as any).radio.level = 1));
+  await expect(page.locator('.waveform path')).toHaveAttribute('d', fullPeak);
+  await event(page, { type: 'activity', activity: { 939: {
+    209: { system_id: 939, tgid: 209, source_id: 88, last_seen_ms: 30 },
+  } } });
+  await expect(page.locator('.busy .radio')).toHaveText('#88');
+  await event(page, { type: 'now_playing', active_tgid: 0 });
+  await page.evaluate(() => ((window as any).radio.level = 0));
+  await expect(page.locator('.deck .status')).toHaveText('Last heard');
+  await expect(page.locator('.deck h1')).toHaveText('SPD North', { timeout: 800 });
+  await expect(page.locator('.deck .speakers')).toHaveText('#77');
+  await expect(page.locator('.player .details small')).toHaveText('SPD North · Last heard');
 });
 
 test('a simultaneous call stays visible while delayed timestamps advance and expires on duplicates', async ({ page }) => {
@@ -1081,7 +1991,8 @@ test('bulk activity cannot overwrite newer channel and radio updates on the tuni
   await event(page, { type: 'activity', activity: {} });
   await expect(page.locator('.deck h1')).toHaveText('SPD North');
   await send(0);
-  await expect(badge).toHaveCount(0);
+  await expect(page.locator('.deck .status')).toHaveText('Last heard');
+  await expect(badge).toHaveText('North Dispatch');
 });
 
 test('a rejected basemap falls back to street tiles and keeps the radio zones', async ({ page }) => {
@@ -1103,6 +2014,29 @@ test('a rejected basemap falls back to street tiles and keeps the radio zones', 
   expect(errors).toEqual([]);
   await expect(page.locator('.leaflet-control-attribution')).not.toContainText('CARTO');
   await expect(page.locator('.leaflet-overlay-pane path').first()).toBeVisible();
+});
+
+test('aircraft markers use two silhouettes and follow heading updates', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openScanner(page);
+  await page.getByRole('button', { name: 'Fire map', exact: true }).tap();
+  const flights = [
+    { hex: 'AA0001', type: 'helicopter', lon: -122.41, track: 0 },
+    { hex: 'AA0002', type: 'fixed_wing', lon: -122.35, track: 45 },
+    { hex: 'AA0003', type: 'medevac', lon: -122.29, track: 180 },
+  ].map(ac => ({ ...ac, lat: 47.63, updated_at: Date.now() }));
+  await event(page, { type: 'aircraft_updated', aircraft: flights });
+  const [heli, plane, medevac] = flights.map(ac => page.locator(`[title="${ac.hex}"] .aircraft-marker`));
+  const body = await heli.locator('path').first().getAttribute('d');
+  await expect(plane.locator('path').first()).not.toHaveAttribute('d', body!);
+  await expect(medevac.locator('path').first()).toHaveAttribute('d', body!);
+  await expect(medevac).toHaveCSS('fill', 'rgb(255, 152, 141)');
+  await expect(plane).toHaveAttribute('style', /rotate\(45deg\)/);
+  flights[1].track = 90;
+  await event(page, { type: 'aircraft_updated', aircraft: flights });
+  await expect(plane).toHaveAttribute('style', /rotate\(90deg\)/);
+  await plane.tap();
+  await expect(page.locator('.incident-popup')).toContainText('Fixed Wing');
 });
 
 test('map layers, tune links and incident details work while listening', async ({ page }) => {
@@ -1149,7 +2083,7 @@ test('map layers, tune links and incident details work while listening', async (
   expect(await output(page)).toEqual(['live']);
 });
 
-test('speech clarity remembers the choice and processes only the audible source', async ({ page }) => {
+async function mockAudioGraph(page: Page) {
   await page.addInitScript(() => {
     const w = window as any;
     const routes = new Set<string>();
@@ -1170,17 +2104,278 @@ test('speech clarity remembers the choice and processes only the audible source'
     }
     w.AudioContext = class {
       state = 'running';
+      sampleRate = 48000;
       destination = w.speaker = {};
       createMediaStreamSource() { return source('live'); }
       createMediaElementSource() { return source('replay'); }
+      createWaveShaper() { return node(); }
+      createIIRFilter() {
+        w.detectors = (w.detectors ?? 0) + 1;
+        return node();
+      }
       createBiquadFilter() { return { ...node(), frequency: {}, Q: {}, gain: {} }; }
-      createGain() { return { ...node(), gain: {} }; }
+      createGain() {
+        const gain = {
+          value: 1,
+          setTargetAtTime(value: number) { this.value = value; },
+          setValueAtTime(value: number) { this.value = value; },
+        };
+        (w.gains ??= []).push(gain);
+        w.outputGain ??= gain;
+        return { ...node(), gain, disconnect() {} };
+      }
       createDynamicsCompressor() {
         return { ...node(), threshold: {}, ratio: {}, knee: {}, attack: {}, release: {} };
       }
       async close() {}
     };
   });
+}
+
+test('handoff fades only the old voice, waits for the latest request and returns to native audio', async ({ page }) => {
+  await mockAudioGraph(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => {
+    localStorage.setItem('tunedChannels', JSON.stringify({ 939: [205, 209] }));
+    localStorage.setItem('norasector:volume', '85');
+  });
+  await openScanner(page);
+  const east = { system_id: 939, tgid: 209, id: 'east', start_ms: Date.now(), duration_ms: 2250, live: true };
+  const north = { ...east, id: 'north', tgid: 205 };
+  const msg = (request: number, playing: object | null) => event(page, {
+    type: 'now_playing', active_system_id: 939, active_tgid: 205,
+    replay: { request, calls: [north, east], playing },
+  });
+  const graph = () => page.evaluate(() => {
+    const w = window as any;
+    return [...w.gains.map((node: GainNode['gain']) => node.value), ...w.routes()];
+  });
+  await msg(0, null);
+  await page.getByRole('button', { name: /Replay SPD North/ }).tap();
+  await page.getByRole('button', { name: /Replay SPD East/ }).tap();
+  await msg(1, { ...north, position_ms: 400, paused: false });
+  expect(await graph()).toEqual([0.85, 0.04, 'live']);
+  await msg(2, { ...east, position_ms: 200, paused: false });
+  expect(await graph()).toEqual([0.85, 1, 'live']);
+  await expect(page.locator('.deck h1')).toHaveText('SPD East');
+  await page.getByRole('button', { name: 'Volume', exact: true }).tap();
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  await slider.fill('100');
+  await slider.press('Escape');
+  await page.getByRole('button', { name: 'Go live', exact: true }).tap();
+  await msg(2, { ...east, position_ms: 800, paused: false });
+  expect(await graph()).toEqual([1, 0.04, 'live']);
+  await msg(2, null);
+  await expect.poll(() => output(page)).toEqual(['live']);
+  expect(await graph()).toEqual([1, 1]);
+});
+
+test('volume boosts live and replay once, survives reload and resets to native playback', async ({ page }) => {
+  await mockAudioGraph(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await openScanner(page);
+  const button = page.getByRole('button', { name: 'Volume', exact: true });
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  const graph = () => page.evaluate(() => [(window as any).outputGain?.value, ...(window as any).routes()]);
+  await button.tap();
+  await expect(slider).toHaveValue('100');
+  await slider.fill('175');
+  expect(await graph()).toEqual([expect.closeTo(2.45), 'live']);
+  expect(await page.evaluate(() => (window as any).detectors)).toBe(1);
+  expect(await output(page)).toEqual([]);
+  await slider.fill('250');
+  expect(await graph()).toEqual([expect.closeTo(4.33), 'live']);
+  await slider.press('Escape');
+  await expect(slider).toBeHidden();
+  await expect(button).toBeFocused();
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await page.getByRole('checkbox', { name: 'Speech clarity' }).tap();
+  await page.getByRole('button', { name: 'Close', exact: true }).tap();
+  expect(await graph()).toEqual([expect.closeTo(4.33), 'live']);
+  await page.locator('.times button').first().tap();
+  await expect.poll(graph).toEqual([expect.closeTo(4.33), 'replay']);
+  await button.tap();
+  await slider.fill('50');
+  expect(await graph()).toEqual([0.5, 'replay']);
+  await expect(page.locator('audio').last()).toHaveJSProperty('volume', 1);
+  await slider.fill('300');
+  await page.getByRole('button', { name: 'Go live' }).tap();
+  await expect(slider).toBeHidden();
+  expect(await graph()).toEqual([expect.closeTo(5.8), 'live']);
+  expect(await page.evaluate(() => (window as any).detectors)).toBe(1);
+  await page.reload();
+  await expect.poll(graph).toEqual([expect.closeTo(5.8), 'live']);
+  await button.tap();
+  await expect(slider).toHaveValue('300');
+  await page.getByRole('button', { name: 'Reset volume to 100%' }).tap();
+  await expect(slider).toHaveValue('100');
+  expect(await graph()).toEqual([1, 'live']); // Clarity still enabled.
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await page.getByRole('checkbox', { name: 'Speech clarity' }).tap();
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('volume mute leaves playback running and native fallback reports unavailable boost', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).AudioContext = undefined; });
+  await page.setViewportSize({ width: 320, height: 670 });
+  await openScanner(page);
+  const button = page.getByRole('button', { name: 'Volume', exact: true });
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  await button.tap();
+  await slider.fill('200');
+  await expect(page.getByText('Boost unavailable for this audio.')).toBeVisible();
+  await slider.fill('0');
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Muted');
+  expect(await output(page)).toEqual([]);
+  await expect(page.locator('audio').first()).toHaveJSProperty('paused', false);
+  await page.locator('.times button').first().tap();
+  await expect(page.locator('audio').last()).toHaveJSProperty('paused', false);
+  expect(await output(page)).toEqual([]);
+  await button.tap();
+  await slider.fill('50');
+  await expect(page.locator('audio').last()).toHaveJSProperty('volume', 0.5);
+  expect(await output(page)).toEqual(['clip']);
+  await page.getByRole('button', { name: 'Go live' }).tap();
+  await expect(page.locator('audio').first()).toHaveJSProperty('volume', 0.5);
+  expect(await output(page)).toEqual(['live']);
+});
+
+test('volume preserves a saved boost on upgrade and reset clears it', async ({ page }) => {
+  await mockAudioGraph(page);
+  await page.addInitScript(() => {
+    if (!sessionStorage.getItem('seeded')) {
+      localStorage.setItem('norasector:volume', '300');
+      sessionStorage.setItem('seeded', '1');
+    }
+  });
+  await openScanner(page);
+  const button = page.getByRole('button', { name: 'Volume', exact: true });
+  const slider = page.getByRole('slider', { name: 'Volume' });
+  await button.tap();
+  await expect(slider).toHaveValue('200');
+  expect(await page.evaluate(() => (window as any).outputGain.value)).toBeCloseTo(3.03);
+  await page.getByRole('button', { name: 'Reset volume to 100%' }).tap();
+  await page.reload();
+  await button.tap();
+  await expect(slider).toHaveValue('100');
+});
+
+test('volume lifts speech between loud peaks without clipping or ducking the next syllable', async ({ page }) => {
+  await openScanner(page);
+  const levels = await page.evaluate(async () => {
+    const { playbackVolume } = await import('/src/lib/webrtc/volume.ts');
+    const result = [];
+    for (const level of [50, 100, 150, 200, 300]) {
+      const context = new OfflineAudioContext(1, 24000, 48000);
+      const signal = context.createConstantSource();
+      signal.offset.value = 0.05;
+      signal.offset.setValueAtTime(0.9, 0.2);
+      signal.offset.setValueAtTime(-0.9, 0.24);
+      signal.offset.setValueAtTime(0.05, 0.25);
+      signal.connect(playbackVolume(context, level).input);
+      signal.start();
+      const samples = (await context.startRendering()).getChannelData(0);
+      result.push({
+        before: samples[4800], after: samples[12480],
+        max: Math.max(...samples), min: Math.min(...samples),
+      });
+    }
+    return result;
+  });
+  for (const [i, {before, after, max, min}] of levels.entries()) {
+    expect(before).toBeCloseTo([0.025, 0.05, 0.096, 0.152, 0.29][i], 3);
+    expect(after).toBeCloseTo(before, 4);
+    expect(max).toBeLessThan(1);
+    expect(min).toBeCloseTo(-max, 4);
+    if (i >= 2) expect(max).toBeGreaterThan(0.9);
+  }
+});
+
+test('live volume lifts soft voices, releases after a tone and leaves noise and strong speech alone', async ({ page }) => {
+  await openScanner(page);
+  const results = await page.evaluate(async () => {
+    const { liveLeveler, playbackVolume } = await import('/src/lib/webrtc/volume.ts');
+    const results = [];
+    for (const rate of [44100, 48000]) {
+      for (const volume of [100, 200, 300]) {
+        const ctx = new OfflineAudioContext(1, rate * 3, rate);
+        const leveler = liveLeveler(ctx, playbackVolume(ctx, volume).input);
+        leveler.setLevel(volume);
+        const source = ctx.createConstantSource();
+        for (const [i, amplitude] of [0.0007, 0.01, 0.08, 0.9, 0.01, 0.0007].entries())
+          source.offset.setValueAtTime(amplitude, i / 2);
+        source.connect(leveler.input);
+        source.start();
+        const audio = (await ctx.startRendering()).getChannelData(0);
+        const at = (s: number) => audio[Math.round(rate * s)];
+        results.push({
+          volume, quiet: at(0.95), strong: at(1.45), recovered: at(2.25),
+          noise: at(0.45), tail: at(2.95), peak: audio.reduce((m, x) => Math.max(m, Math.abs(x)), 0),
+        });
+      }
+    }
+    return results;
+  });
+  for (const {volume, quiet, strong, recovered, noise, tail, peak} of results) {
+    const boost = (volume / 100) ** 1.6;
+    expect(quiet).toBeCloseTo(volume === 300 ? 0.182 : volume === 200 ? 0.063 : 0.01, 3);
+    expect(strong).toBeCloseTo(0.08 * boost, 3);
+    expect(recovered).toBeGreaterThan(quiet * 0.94);
+    expect(noise).toBeCloseTo(0.0007 * boost, 4);
+    expect(tail).toBeCloseTo(noise, 4);
+    expect(peak).toBeLessThan(0.98);
+  }
+});
+
+test('a late initial tune cannot undo a new priority pin when changing channel hold', async ({ page }) => {
+  await page.addInitScript(() => { (window as any).tuneReplies = []; });
+  await openScanner(page);
+  const pin = page.locator('.channel').getByRole('button', { name: /Pin SPD North/ });
+  const acknowledge = () => page.evaluate(() => {
+    const w = window as any;
+    w.radio.event(w.tuneReplies.shift());
+  });
+  await pin.tap();
+  await acknowledge();
+  await expect(pin).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'NoraSector menu' }).tap();
+  await page.getByRole('combobox', { name: 'Channel hold' }).selectOption('1500');
+  await acknowledge();
+  await acknowledge();
+  expect(await page.evaluate(() => (window as any).radio.tune)).toMatchObject({
+    priority: { system_id: 939, tgid: 205 }, hold_ms: 1500,
+  });
+  await expect(pin).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => localStorage.getItem('norasector:pin'))).toBe('939:205');
+});
+
+test('channel hold updates the current tune and persists without changing the priority', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.tunedChannels = JSON.stringify({ 939: [205, 209] });
+    localStorage['norasector:pin'] = '939:209';
+  });
+  await openScanner(page);
+  const menu = page.getByRole('button', { name: 'NoraSector menu' });
+  const hold = page.getByRole('combobox', { name: 'Channel hold' });
+  const tune = () => page.evaluate(() => (window as any).radio.tune);
+  await menu.tap();
+  await expect(hold).toHaveValue('1000');
+  await expect(hold.locator('option')).toHaveText(['0.3 s', '0.5 s', '1 s', '1.5 s', '2 s']);
+  const initial = await tune();
+  expect(initial).toMatchObject({ hold_ms: 1000, priority: { system_id: 939, tgid: 209 }, live_replay: true });
+  await hold.selectOption('2000');
+  expect(await tune()).toEqual({ ...initial, hold_ms: 2000 });
+  expect(await page.evaluate(() => (window as any).radio.connections)).toBe(1);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await menu.tap();
+  await expect(hold).toHaveValue('2000');
+  await expect.poll(tune).toEqual({ ...initial, hold_ms: 2000 });
+  await hold.selectOption('300');
+  expect(await tune()).toEqual({ ...initial, hold_ms: 300 });
+});
+
+test('speech clarity remembers the choice and processes only the audible source', async ({ page }) => {
+  await mockAudioGraph(page);
   await openScanner(page);
   const routes = () => page.evaluate(() => (window as any).routes());
   const menu = page.getByRole('button', { name: 'NoraSector menu' });

@@ -25,6 +25,8 @@ pub struct Frame {
     pub frame_number: u64,
     #[prost(bytes = "bytes", tag = "7")]
     pub data: Bytes,
+    #[prost(bool, tag = "8")]
+    pub priority_broadcast: bool,
 }
 #[derive(Clone, Message)]
 pub struct Activity {

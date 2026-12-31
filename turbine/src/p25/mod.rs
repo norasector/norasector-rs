@@ -1,7 +1,13 @@
 mod control;
 mod fec;
 mod frame;
+mod history;
+#[cfg(feature = "m1")]
+#[path = "../../m1/bridge.rs"]
+mod m1;
+#[cfg(any(test, not(feature = "m1")))]
 mod modem;
+mod patch;
 mod sites;
 mod tdma;
 mod vocoder;
@@ -11,19 +17,24 @@ use crate::{
     config::{Band, System},
 };
 use control::{Control, Plan};
+#[cfg(feature = "m1")]
+use m1::Modem;
+#[cfg(not(feature = "m1"))]
 use modem::Modem;
 use rayon::prelude::*;
 
 const ROTATE: [[u8; 4]; 4] = [[0, 1, 2, 3], [1, 3, 0, 2], [3, 2, 1, 0], [2, 0, 3, 1]];
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, serde::Serialize)]
 struct Grant {
     system: u32,
+    nac: u16,
     group: u32,
     src: u32,
     freq: i64,
     network: u64,
     slot: usize,
     encrypted: bool,
+    emergency: Option<bool>,
 }
 
 enum Decoder {
@@ -32,6 +43,7 @@ enum Decoder {
 }
 struct Carrier {
     freq: i64,
+    nac: u16,
     network: u64,
     modem: Modem,
     decoder: Decoder,
@@ -49,6 +61,7 @@ impl Carrier {
         };
         Self {
             freq: g.freq,
+            nac: g.nac,
             network: g.network,
             modem: Modem::new(b.rate, g.freq - b.center, tdma),
             decoder,
@@ -72,27 +85,54 @@ impl Carrier {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Watch {
+    Dispatch,
+    Hold,
+}
+
 pub fn receiver(
     band: Band,
     sys: &System,
     metrics: crate::metrics::Metrics,
-) -> Box<dyn RadioSystem> {
-    let primary = Receiver::new(band, sys.id, &sys.control_freqs, metrics.clone());
+    history: Option<&std::path::Path>,
+    signals: Option<&std::path::Path>,
+    tones: &[(u32, u16, Watch)],
+    patch_server: Option<&str>,
+) -> anyhow::Result<Box<dyn RadioSystem>> {
+    let site = |controls: &[i64], role| -> anyhow::Result<Receiver> {
+        let mut r = Receiver::new(band, sys.id, controls, metrics.clone());
+        if let Some(path) = history {
+            r.history = Some(history::Capture::start(
+                path, signals, sys.id, role, band, tones,
+            )?);
+        }
+        if let Some(server) = patch_server {
+            r.publisher = Some(patch::Publisher::new(server, sys.id, role, band.rate)?);
+        }
+        Ok(r)
+    };
+    let primary = site(&sys.control_freqs, "primary")?;
     if sys.fallback_control_freqs.is_empty() {
-        Box::new(primary)
+        Ok(Box::new(primary))
     } else {
-        let fallback = Receiver::new(band, sys.id, &sys.fallback_control_freqs, metrics);
-        Box::new(sites::Pair::new(primary, fallback))
+        let fallback = site(&sys.fallback_control_freqs, "fallback")?;
+        Ok(Box::new(sites::Pair::new(primary, fallback)))
     }
 }
 
 struct Receiver {
+    #[cfg(feature = "channelizer")]
+    bank: m1::Bank,
     metrics: crate::metrics::Metrics,
     band: Band,
     id: u32,
     now: u64,
     controls: Vec<Control>,
     plan: Plan,
+    patches: patch::Patches,
+    history: Option<history::Capture>,
+    publisher: Option<patch::Publisher>,
     grants: Vec<Grant>,
     voice: Vec<Carrier>,
     blocks: u64,
@@ -101,12 +141,17 @@ struct Receiver {
 impl Receiver {
     fn new(band: Band, id: u32, controls: &[i64], metrics: crate::metrics::Metrics) -> Self {
         Self {
+            #[cfg(feature = "channelizer")]
+            bank: m1::Bank::default(),
             band,
             id,
             metrics,
             now: 0,
             controls: controls.iter().map(|&f| Control::new(band, f)).collect(),
             plan: Plan::default(),
+            patches: patch::Patches::new(id, band.rate),
+            history: None,
+            publisher: None,
             grants: vec![],
             voice: vec![],
             blocks: 0,
@@ -135,7 +180,7 @@ impl Receiver {
             }
         };
         let c = &mut self.voice[i];
-        if c.network != g.network {
+        if c.network != g.network || c.nac != g.nac {
             *c = Carrier::new(b, g);
         }
         let slot = g.slot;
@@ -143,6 +188,24 @@ impl Receiver {
         if old.group == g.group && g.src == 0 && self.now < c.expires[slot] {
             g.src = old.src;
             g.encrypted |= old.encrypted;
+            g.emergency = g.emergency.or(old.emergency);
+        }
+        if g.emergency == Some(true) && (old.group != g.group || old.emergency != Some(true)) {
+            eprintln!(
+                "P25 emergency grant system={} nac={} tgid={} sample={} patch_members={:?} unix_ms={}",
+                self.id,
+                g.nac,
+                g.group,
+                self.now,
+                self.patches.members(g.nac, g.group).collect::<Vec<_>>(),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000
+            );
+            self.metrics.point(|| {
+                format!(
+                    "p25.emergency,system_id={},tgid={} grants=1i",
+                    self.id, g.group
+                )
+            });
         }
         if !g.encrypted && !c.active() && c.expires != [0; 2] {
             // Reacquire clock after a gap while retaining muted-slot metadata.
@@ -183,6 +246,16 @@ impl RadioSystem for Receiver {
             None => &mut self.controls[..],
         };
         let voice = &mut self.voice;
+        #[cfg(feature = "channelizer")]
+        self.bank.prepare(
+            iq,
+            controls.iter_mut().map(|c| &mut c.modem).chain(
+                voice
+                    .iter_mut()
+                    .filter(|v| v.active())
+                    .map(|v| &mut v.modem),
+            ),
+        );
         if parallel && (controls.len() > 1 || voice.iter().any(Carrier::active)) {
             rayon::join(
                 || controls.par_iter_mut().for_each(|c| c.process(iq, now)),
@@ -196,15 +269,63 @@ impl RadioSystem for Receiver {
                 v.process(iq, b.output);
             }
         }
+        self.patches.expire(now);
         for c in &mut self.controls {
             for (nac, block) in c.blocks.drain(..) {
                 self.blocks += 1;
+                if let Some(h) = &mut self.history {
+                    h.block(now, c.freq, nac, block);
+                }
+                if let Some(cmd) = patch::Command::tsbk(&block) {
+                    if let Some(h) = &mut self.history {
+                        h.regroup(now, nac, "control", cmd);
+                    }
+                    self.metrics
+                        .point(|| format!("p25.packet.processed,type=p25 {}=1i", cmd.metric()));
+                    self.patches.apply(nac, cmd, now);
+                    continue;
+                }
                 if let Some(field) = control::metric(block) {
                     self.metrics
                         .point(|| format!("p25.packet.processed,type=p25 {field}=1i"));
                 }
                 self.plan.update(self.id, nac, block, &mut self.grants);
             }
+        }
+        // Process CRC-checked associated signaling after the workers join,
+        // before routing either slot. Both sites expand before site selection.
+        for v in voice.iter_mut() {
+            if let Decoder::Tdma(d) = &mut v.decoder {
+                for (group, fast, data) in d.signaling.drain(..) {
+                    if let Some(h) = &mut self.history {
+                        h.signaling(now, v.nac, group, fast, data);
+                    }
+                }
+                for command in d.patches.drain(..) {
+                    if let Some(h) = &mut self.history {
+                        h.regroup(now, v.nac, "mac", command);
+                    }
+                    self.patches.apply(v.nac, command, now);
+                }
+            }
+        }
+        let marker = self
+            .history
+            .as_mut()
+            .is_some_and(|h| h.advance(now, &self.patches));
+        if let Some(publisher) = &mut self.publisher {
+            publisher.update(now, &self.patches, self.history.as_ref(), marker);
+        }
+        if let Some(h) = &mut self.history {
+            h.status(now, &self.patches, marker);
+            for &g in &self.grants {
+                h.grant(now, g);
+            }
+            for change in self.patches.changes.drain(..) {
+                h.patch(now, change);
+            }
+        } else {
+            self.patches.changes.clear();
         }
         for v in voice {
             if !v.audio.is_empty() {
@@ -213,7 +334,12 @@ impl RadioSystem for Receiver {
                     v.freq, v.expires
                 );
             }
-            out.append(&mut v.audio);
+            for mut audio in v.audio.drain(..) {
+                if let Some(h) = &mut self.history {
+                    h.annotate_voice(now, v.nac, &mut audio, &self.patches);
+                }
+                self.patches.route(v.nac, audio, out);
+            }
         }
         self.assignments += self.grants.len() as u64;
         for i in 0..self.grants.len() {
@@ -265,6 +391,75 @@ mod tests {
         assert!(c.active() && c.grants[0].encrypted);
         assert_eq!(c.grants[0].src, 123);
         assert_eq!(c.grants[1].group, 101);
+    }
+    #[test]
+    fn temporary_announcement_routes_only_while_signaled() {
+        let mut r = rx();
+        let mut out = vec![];
+        let nac = 0x3a7;
+        for block in [
+            [0x3b, 0, 0, 0xbe, 0xe0, 3, 0xab, 0, 0, 0, 0, 0],
+            // A TDMA channel in the test receiver's capture.
+            [0x33, 0, 0x23, 0, 0, 100, 9, 0x2b, 0xd, 0, 0, 0],
+            [0x80, 0x90, 0, 100, 0, 101, 0, 102, 0, 103, 0, 0],
+            [0x82, 0x90, 0x80, 32, 0, 0, 100, 1, 2, 3, 0, 0],
+        ] {
+            r.controls[0].blocks.push((nac, block));
+        }
+        r.process(&[0; 2], &mut out, false);
+        assert_eq!(r.voice.len(), 1);
+        let grant = r.voice[0].grants[0];
+        assert_eq!(grant.emergency, Some(true));
+        assert_eq!(grant.group, 100);
+        let audio = Audio {
+            system: grant.system,
+            group: grant.group,
+            src: grant.src,
+            emergency: true,
+            samples: vec![1.0],
+            ..Default::default()
+        };
+        r.voice[0].audio.push(audio.clone());
+        r.process(&[0; 2], &mut out, true);
+        assert_eq!(
+            out.drain(..).map(|a| a.group).collect::<Vec<_>>(),
+            [100, 101, 102, 103]
+        );
+        r.controls[0]
+            .blocks
+            .push((nac, [0x81, 0x90, 0, 100, 0, 100, 0, 0, 0, 0, 0, 0]));
+        r.voice[0].audio.push(audio);
+        r.process(&[0; 2], &mut out, false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].group, 100);
+        assert!(out[0].emergency);
+    }
+    #[test]
+    fn emergency_flag_survives_grant_updates_without_creating_a_patch() {
+        let mut r = rx();
+        let grant = Grant {
+            system: 2508,
+            group: 100,
+            src: 7,
+            freq: 769218750,
+            network: 1,
+            emergency: Some(true),
+            ..Default::default()
+        };
+        r.assign(grant);
+        r.assign(Grant {
+            src: 0,
+            emergency: None,
+            ..grant
+        });
+        assert_eq!(r.voice[0].grants[0].emergency, Some(true));
+        assert_eq!(r.patches.members(0, 100).count(), 0);
+        r.assign(Grant {
+            src: 8,
+            emergency: Some(false),
+            ..grant
+        });
+        assert_eq!(r.voice[0].grants[0].emergency, Some(false));
     }
     #[test]
     fn expiry_uses_transfer_end_and_sample_count() {

@@ -1,9 +1,9 @@
 //! Decode each Redis message once. A listener that falls behind may skip old
 //! audio, but never applies backpressure to another listener or to Redis.
-use super::session::Channel;
+use super::{replay::Buffer, session::Channel};
 use crate::{
     bus::Bus,
-    config::{Catalog, optional},
+    config::{Catalog, Groups, optional},
     ingester::{Activity, Frame},
 };
 use anyhow::Result;
@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub enum Event {
+    Shutdown,
     Audio(Instant, Frame),
     Message(Option<Channel>, Arc<str>),
 }
@@ -36,15 +37,37 @@ pub struct Hub {
     pub bus: Bus,
     pub catalog: Arc<Catalog>,
     pub limit: usize,
+    pub dispatch: Groups,
     pub events: broadcast::Sender<Event>,
     pub listeners: AtomicUsize,
     pub connected: AtomicUsize,
+    pub subscribed: AtomicBool,
     pub activity: RwLock<Value>,
+    pub replay: Mutex<Buffer>,
     systems: HashSet<u32>,
 }
 
 impl Hub {
     pub fn start(bus: Bus, catalog: Arc<Catalog>, limit: usize) -> Result<Arc<Self>> {
+        let dispatch: Groups = optional("PRIORITY_DISPATCH")
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        for (&system, channels) in &dispatch {
+            for &tg in channels {
+                anyhow::ensure!(
+                    catalog.allowed(system, tg)
+                        && catalog
+                            .systems
+                            .iter()
+                            .filter(|s| s.id == system)
+                            .flat_map(|s| s.departments.values())
+                            .flat_map(|d| &d.channels)
+                            .any(|c| c.tgid == tg && !c.encrypted),
+                    "priority dispatch requires a playable catalogued channel {system}/{tg}"
+                );
+            }
+        }
         let systems = match optional("SYSTEMIDS") {
             Some(ids) => ids
                 .split(',')
@@ -56,19 +79,25 @@ impl Hub {
             bus,
             catalog,
             limit,
+            dispatch,
             events: broadcast::channel(512).0,
             listeners: AtomicUsize::new(0),
             connected: AtomicUsize::new(0),
+            subscribed: AtomicBool::new(false),
             activity: RwLock::new(json!({})),
+            replay: Mutex::default(),
             systems,
         });
         let listener = hub.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(error) = listener.subscribe().await {
+                let result = listener.subscribe().await;
+                listener.subscribed.store(false, Ordering::Relaxed);
+                if let Err(error) = result {
                     tracing::warn!(%error,"Redis subscription lost");
                 }
                 *listener.activity.write().await = json!({});
+                *listener.replay.lock().unwrap() = Buffer::default();
                 sleep(Duration::from_secs(1)).await;
             }
         });
@@ -89,12 +118,14 @@ impl Hub {
             ][..],
         )
         .await?;
+        self.subscribed.store(true, Ordering::Relaxed);
         let mut stream = sub.on_message();
         let mut active = ActivityMap::new();
         let mut tick = interval(Duration::from_millis(100));
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    self.replay.lock().unwrap().expire(Instant::now());
                     *self.activity.write().await = snapshot(&mut active, Utc::now());
                 }
                 message = stream.next() => {
@@ -125,7 +156,11 @@ impl Hub {
             }
         } else if key.starts_with("sysid:") {
             if let Some(frame) = Frame::validated(payload) {
-                let _ = self.events.send(Event::Audio(Instant::now(), frame));
+                let now = Instant::now();
+                if self.systems.contains(&frame.system_id) {
+                    self.replay.lock().unwrap().push(&frame, now);
+                }
+                let _ = self.events.send(Event::Audio(now, frame));
             }
         } else if let Some(event) = update(key, payload) {
             let _ = self.events.send(event);

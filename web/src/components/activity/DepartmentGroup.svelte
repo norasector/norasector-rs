@@ -3,6 +3,8 @@
   import ChevronIcon from '../shared/icons/ChevronIcon.svelte';
   import RecordingsIcon from '../shared/icons/RecordingsIcon.svelte';
   import PinButton from '../scanner/PinButton.svelte';
+  import PatchLabel from '../scanner/PatchLabel.svelte';
+  import AirHeld from '../scanner/AirHeld.svelte';
   import {
     getActivityState,
     isTuned,
@@ -45,7 +47,7 @@
   </button>
   {#if expanded}
     <div transition:slide={{ duration: 160 }}>
-      {#each channels as channel}
+      {#each channels as channel (channel.tgid)}
         {const tuned = $derived(isTuned(channel.system_id, channel.tgid))}
         {const speaking = $derived(
           activity.isTransmitting &&
@@ -63,9 +65,11 @@
             <span class="indicator"></span>
             <span>
               <span>{channel.name}</span>
+              <AirHeld {channel} {now} />
+              <PatchLabel {channel} />
               {#if speaking}<small>On air</small>
               {:else if lastMs !== null}<small>{formatLastSeen(lastMs)}</small>
-              {:else if hasSeededLastSeen()}<small>Over 24h ago</small>{/if}
+              {:else if hasSeededLastSeen()}<small>No traffic in 7 days</small>{/if}
             </span>
           </button>
           {#if tuned}<PinButton {channel} />{/if}

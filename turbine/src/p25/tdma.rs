@@ -40,7 +40,7 @@ const DUID:[i8;256]=[
 	-1, 13, 7, -1, 11, -1, -1, 15, 14, -1, -1, 15, -1, 15, 15, 15,
 ];
 
-use super::{Grant, ROTATE, fec, vocoder::AmbeStream};
+use super::{Grant, ROTATE, fec, patch::Command, vocoder::AmbeStream};
 use crate::{Audio, Resampler};
 const SYNC: u64 = 0x575d57f7ff;
 
@@ -71,6 +71,8 @@ pub struct Tdma {
     misses: usize,
     frame: [u8; 180],
     slots: [Slot; 2],
+    pub(super) patches: Vec<Command>,
+    pub(super) signaling: Vec<(u32, bool, [u8; 21])>,
 }
 #[derive(Default)]
 struct Slot {
@@ -79,6 +81,7 @@ struct Slot {
     clear: bool,
     idle: bool,
     blocked: bool,
+    emergency: bool,
     filter: Resampler,
     decoder: Option<Box<AmbeStream>>,
     fragments: [Option<[u8; 4]>; 5],
@@ -96,6 +99,8 @@ impl Tdma {
             misses: 0,
             frame: [0; 180],
             slots: Default::default(),
+            patches: vec![],
+            signaling: vec![],
         }
     }
     pub fn receive(
@@ -119,6 +124,7 @@ impl Tdma {
                     ..Default::default()
                 };
             }
+            s.grant.emergency = g.emergency;
         }
         for &x in dibits {
             let mut sync = None;
@@ -201,13 +207,23 @@ impl Tdma {
             s.reset_voice();
         }
         match kind {
-            9 | 15 | 3 | 12 => s.mac(b, matches!(kind, 9 | 15), pos),
+            9 | 15 | 3 | 12 => {
+                let fast = matches!(kind, 9 | 15);
+                if let Some(data) = mac_data(b, fast) {
+                    // Preserve CRC-checked signaling, including unknown structures.
+                    // PTT bodies and their encryption metadata stay out of history.
+                    if matches!(data[0] >> 5, 3 | 4 | 6) {
+                        self.signaling.push((s.grant.group, fast, data));
+                    }
+                    s.mac(&data, fast, pos, &mut self.patches);
+                }
+            }
             0 | 6 if pos < 5 => s.voice(b, kind == 6, pos, rate, out),
             -1 if pos < 5 && s.first.is_some() && !s.idle && !s.blocked && s.clear => {
                 if let Some(d) = s.decoder.as_mut() {
                     let mut pcm = [0.; 640];
                     d.conceal(&mut pcm);
-                    s.emit(&pcm, rate, out);
+                    s.emit(&pcm, rate, out, [0; 4]);
                 }
             }
             _ => (),
@@ -228,13 +244,17 @@ impl Slot {
         self.decoder = None;
         self.filter = Resampler::default();
     }
-    fn emit(&mut self, pcm: &[f32], rate: usize, out: &mut Vec<Audio>) {
+    fn emit(&mut self, pcm: &[f32], rate: usize, out: &mut Vec<Audio>, tone_ids: [u8; 4]) {
         out.push(Audio {
             system: self.grant.system,
             group: self.grant.group,
+            patch_from: None,
+            emergency: self.emergency || self.grant.emergency.unwrap_or(false),
             src: self.src,
             freq: self.grant.freq,
             samples: self.filter.convert(pcm, rate),
+            tone_ids,
+            ..Default::default()
         });
     }
     fn voice(&mut self, b: &[u8], last: bool, pos: usize, rate: usize, out: &mut Vec<Audio>) {
@@ -273,13 +293,18 @@ impl Slot {
         let mut pcm = [0.; 640];
         let len = if last { 320 } else { 640 };
         let mut rejected = 0;
-        for (chunk, off) in pcm[..len]
+        let mut tones = [0; 4];
+        for (i, (chunk, off)) in pcm[..len]
             .as_chunks_mut::<160>()
             .0
             .iter_mut()
             .zip([11, 48, 96, 133])
+            .enumerate()
         {
             let ambe = fec::ambe(&b[off..off + 36]);
+            if let Some(super::vocoder::Ambe::Tone(id, _)) = &ambe {
+                tones[i] = *id as u8;
+            }
             rejected += usize::from(ambe.is_none());
             if let Some(frame) = d.decode(ambe) {
                 chunk.copy_from_slice(&frame);
@@ -292,19 +317,18 @@ impl Slot {
             self.grant.freq,
             len / 160
         );
-        self.emit(&pcm[..len], rate, out);
+        self.emit(&pcm[..len], rate, out, tones);
         if self.blocked {
             self.decoder = None;
             self.filter = Resampler::default();
         }
     }
-    fn mac(&mut self, b: &[u8], fast: bool, pos: usize) {
-        let Some(data) = mac_data(b, fast) else {
-            return;
-        };
-        match data[0] >> 5 {
+    fn mac(&mut self, data: &[u8; 21], fast: bool, pos: usize, patches: &mut Vec<Command>) {
+        let op = data[0] >> 5;
+        match op {
             1 => {
                 self.reset_voice();
+                self.emergency = false;
                 let group = u16::from_be_bytes([data[16], data[17]]) as u32;
                 self.clear = data[10] == 0x80 && group == self.grant.group;
                 self.idle = false;
@@ -315,35 +339,60 @@ impl Slot {
             }
             2 | 3 => {
                 self.reset_voice();
+                self.emergency = false;
                 self.idle = true;
                 self.src = 0;
             }
-            4 => self.active_user(&data[1..if fast { 18 } else { 21 }]),
             _ => (),
         }
+        if matches!(op, 3 | 4 | 6) {
+            self.signaling(&data[1..if fast { 18 } else { 21 }], op == 4, patches);
+        }
     }
-    fn active_user(&mut self, mut msg: &[u8]) {
+    // Walk complete MAC structures only. Never search arbitrary payload
+    // bytes for a vendor opcode, including inside PTT or END_PTT.
+    fn signaling(&mut self, mut msg: &[u8], active: bool, patches: &mut Vec<Command>) {
         while !msg.is_empty() {
-            match msg[0] {
-                0x42 | 0x7c if msg.len() >= 9 => msg = &msg[9..],
-                1 | 0x21 => {
-                    let n = if msg[0] == 1 { 7 } else { 14 };
-                    if msg.len() < n {
-                        return;
-                    }
-                    let group = u16::from_be_bytes([msg[2], msg[3]]) as u32;
-                    if group != self.grant.group || msg[1] & 0x40 != 0 || self.grant.encrypted {
-                        self.reset_voice();
-                        self.blocked = true;
-                        return;
-                    }
-                    self.idle = false;
-                    if !self.blocked && self.src == 0 {
-                        self.src = source(&msg[n - 3..]);
-                    }
+            let n = match msg[0] {
+                0x42 | 0x7c => 9,
+                1 => 7,
+                0x21 => 14,
+                0x80..=0xbf if msg.len() >= 3 => usize::from(msg[2] & 0x3f),
+                _ => return,
+            };
+            if n < 3 || n > msg.len() {
+                return;
+            }
+            let (part, remaining) = msg.split_at(n);
+            msg = remaining;
+            if let Some(cmd) = Command::mac(part) {
+                patches.push(cmd);
+            } else if active {
+                // Motorola regroup voice user structures carry the
+                // supergroup, not the individual working talkgroup.
+                let (opts, user) = match part {
+                    [1 | 0x21, opts, user @ ..] => (*opts, user),
+                    [0x80, 0x90, _, user @ ..] if n == 8 => (0, user),
+                    [0xa0, 0x90, _, opts, user @ ..] if n == 16 => (*opts, user),
+                    _ => continue,
+                };
+                let group = u16::from_be_bytes([user[0], user[1]]) as u32;
+                if group != self.grant.group || opts & 0x40 != 0 || self.grant.encrypted {
+                    self.reset_voice();
+                    self.blocked = true;
                     return;
                 }
-                _ => return,
+                if opts & 0x80 != 0 && !self.emergency {
+                    debug!(
+                        "P25 emergency MAC system={} tgid={group}",
+                        self.grant.system
+                    );
+                    self.emergency = true;
+                }
+                self.idle = false;
+                if !self.blocked && self.src == 0 {
+                    self.src = source(&user[2..]);
+                }
             }
         }
     }
@@ -425,7 +474,7 @@ mod tests {
         ];
         receiver.receive(&[], grants, 24000, &mut vec![]);
         let slot = &mut receiver.slots[0];
-        slot.active_user(&[1, 64, 0, 100, 1, 2, 3]);
+        slot.signaling(&[1, 64, 0, 100, 1, 2, 3], true, &mut vec![]);
         assert!(slot.blocked);
         slot.reset_voice();
         grants[0].src = 0x10203;
@@ -434,6 +483,35 @@ mod tests {
         grants[0].group = 101;
         receiver.receive(&[], grants, 24000, &mut vec![]);
         assert!(!receiver.slots[0].blocked);
+    }
+    #[test]
+    fn motorola_voice_user_uses_supergroup_and_checks_call_state() {
+        let mut slot = Slot::default();
+        slot.grant.group = 100;
+        slot.signaling(&[0x80, 0x90, 8, 0, 100, 1, 2, 3], true, &mut vec![]);
+        assert_eq!(slot.src, 0x10203);
+        slot.signaling(&[0x80, 0x90, 8, 0, 101, 1, 2, 3], true, &mut vec![]);
+        assert!(slot.blocked);
+    }
+    #[test]
+    fn associated_signaling_respects_structure_boundaries_and_voice_state() {
+        let mut slot = Slot::default();
+        slot.grant.group = 100;
+        let mut cmds = vec![];
+        let add = [0x81, 0x90, 7, 0, 100, 0, 101];
+        let delete = [0x89, 0x90, 7, 0, 100, 0, 101];
+        let user = [1, 0x80, 0, 100, 1, 2, 3];
+        slot.signaling(&[user, add].concat(), true, &mut cmds);
+        assert_eq!(cmds.pop(), Command::mac(&add));
+        assert!(slot.emergency && !slot.blocked);
+        assert_eq!(slot.src, 0x10203);
+        slot.signaling(&delete, false, &mut cmds);
+        assert_eq!(cmds.pop(), Command::mac(&delete));
+        slot.signaling(&[&[0x80, 0x90, 10][..], &add].concat(), true, &mut cmds);
+        slot.signaling(&[&[0x81, 0x90, 0][..], &add].concat(), true, &mut cmds);
+        assert!(cmds.is_empty());
+        slot.signaling(&[add, [1, 0xc0, 0, 100, 1, 2, 3]].concat(), true, &mut cmds);
+        assert!(slot.blocked);
     }
     #[test]
     fn repaired_mac() {

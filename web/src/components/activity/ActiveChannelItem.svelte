@@ -1,5 +1,8 @@
 <script lang="ts">
   import { getAliasName } from '../../lib/state/talkers.svelte';
+  import PatchLabel from '../scanner/PatchLabel.svelte';
+  import AirHeld from '../scanner/AirHeld.svelte';
+  import { useNow } from '../../lib/utils/channels.svelte';
   import type { TuneChannelHandler } from '../../lib/api/types';
 
   interface Props {
@@ -16,6 +19,7 @@
 
   let { channel, ontunechannel }: Props = $props();
   const speaking = $derived(channel.last_seen_ms < 1000);
+  const clock = useNow();
 </script>
 
 
@@ -28,6 +32,8 @@
 >
   <span class="details">
     <strong>{channel.name}</strong>
+    <AirHeld {channel} now={clock.now} />
+    <PatchLabel {channel} />
     {#if channel.source_id && channel.last_seen_ms < 3000}
       <span class="source">{getAliasName(channel.system_id, channel.source_id) || '#' + channel.source_id}</span>
     {/if}

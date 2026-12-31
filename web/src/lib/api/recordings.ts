@@ -10,8 +10,13 @@ export async function fetchRecordingsForChannel(
   systemId: number,
   tgid: number,
   limit = 250,
+  offset = 0,
+  signal?: AbortSignal,
 ): Promise<RecordingsMap> {
-  return apiFetch<RecordingsMap>(`/recordings/s${systemId}c${tgid}?limit=${limit}`);
+  const page = offset ? `&offset=${offset}` : '';
+  return apiFetch<RecordingsMap>(`/recordings/s${systemId}c${tgid}?limit=${limit}${page}`, {
+    cache: 'no-store', signal,
+  });
 }
 
 export async function fetchRecentRecordings(

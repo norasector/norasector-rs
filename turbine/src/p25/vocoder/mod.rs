@@ -1,7 +1,17 @@
 //! OP25 software_imbe_decoder.cc (Steve Glass, 2008–2009, GPL-3.0-or-later)
 //! and mbelib AMBE-2250 via Turbine. See tables.rs for notices.
+#[cfg(feature = "m1-vocoder")]
+#[path = "../../../m1/harmonics.rs"]
+mod harmonics;
+#[cfg(feature = "m1-vocoder")]
+#[path = "../../../m1/noise.rs"]
+mod noise;
 mod tables;
+#[cfg(feature = "m1-vocoder")]
+use harmonics::idct;
 use num_complex::Complex64;
+#[cfg(not(feature = "m1-vocoder"))]
+use reference_idct as idct;
 use rustfft::{Fft, FftPlanner};
 use std::{
     f64::consts::{PI, SQRT_2, TAU},
@@ -10,6 +20,7 @@ use std::{
 use tables::*;
 
 type Transform = Arc<dyn Fft<f64>>;
+#[cfg(any(test, not(feature = "m1-vocoder")))]
 static FFT: LazyLock<(Transform, Transform)> = LazyLock::new(|| {
     let mut plan = FftPlanner::new();
     (plan.plan_fft_forward(256), plan.plan_fft_inverse(256))
@@ -24,7 +35,8 @@ struct Spectrum {
     amp: [f64; 58],
     voiced: [bool; 58],
 }
-fn idct(x: &[f64], j: usize) -> f64 {
+#[cfg(any(test, not(feature = "m1-vocoder")))]
+fn reference_idct(x: &[f64], j: usize) -> f64 {
     let mut y = x[0];
     for (k, &v) in x.iter().enumerate().skip(1) {
         y += 2.0 * v * (PI * k as f64 * (j as f64 + 0.5) / x.len() as f64).cos();
@@ -206,12 +218,34 @@ impl Synth {
     fn unvoiced(&mut self, s: &Spectrum, out: &mut [f64; 160]) {
         self.noise.copy_within(160.., 0);
         self.fill(51);
+        #[cfg(feature = "m1-vocoder")]
+        let y = noise::synthesize(&self.noise, s);
+        #[cfg(not(feature = "m1-vocoder"))]
+        let y = self.reference_noise(s);
+        out[..56].copy_from_slice(&self.tail[..56]);
+        for i in 56..105 {
+            out[i] = (WS[i + 105] * self.tail[i] + WS[i - 55] * y[i + 96]) * WOAA[i];
+        }
+        out[105..].copy_from_slice(&y[201..]);
+        self.tail.copy_from_slice(&y[..105]);
+    }
+
+    #[cfg(any(test, not(feature = "m1-vocoder")))]
+    fn reference_noise(&self, s: &Spectrum) -> [f64; 256] {
         let mut x = [Complex64::default(); 256];
         for (i, &u) in self.noise.iter().enumerate() {
             x[(i + 151) & 255].re = u * WS[i];
         }
         let mut scratch = [Complex64::default(); 256];
         FFT.0.process_with_scratch(&mut x, &mut scratch);
+        Self::shape_noise(&mut x, s);
+        for i in 1..128 {
+            x[256 - i] = x[i].conj();
+        }
+        FFT.1.process_with_scratch(&mut x, &mut scratch);
+        x.map(|v| v.re)
+    }
+    fn shape_noise(x: &mut [Complex64], s: &Spectrum) {
         // OP25 rounds to single precision before deciding bin boundaries.
         let edge = |i: usize| ((128. / PI * (i as f64 + 0.5) * s.omega) as f32).ceil() as usize;
         let mut lo = edge(0);
@@ -232,20 +266,6 @@ impl Synth {
             lo = hi;
         }
         x[lo..129].fill(Complex64::default());
-        for i in 1..128 {
-            x[256 - i] = x[i].conj();
-        }
-        FFT.1.process_with_scratch(&mut x, &mut scratch);
-        out[..56].copy_from_slice(&self.tail[..56]);
-        for i in 56..105 {
-            out[i] = (WS[i + 105] * self.tail[i] + WS[i - 55] * x[i + 96].re) * WOAA[i];
-        }
-        for i in 105..160 {
-            out[i] = x[i + 96].re;
-        }
-        for (dst, v) in self.tail.iter_mut().zip(x) {
-            *dst = v.re;
-        }
     }
     fn render(&mut self, mut s: Spectrum) -> [f32; 160] {
         let mut out = [0.; 160];
@@ -253,6 +273,20 @@ impl Synth {
         let old = &self.prev;
         let phase = old.phase + 80. * (old.omega + s.omega);
         s.phase = phase - (phase / TAU).round_ties_even() * TAU;
+        Self::voiced(old, &s, &mut out);
+        self.prev = s;
+        out.map(|v| (v.clamp(-32767., 32767.) / 32768.) as f32)
+    }
+    #[cfg(feature = "m1-vocoder")]
+    fn voiced(old: &Spectrum, s: &Spectrum, out: &mut [f64; 160]) {
+        harmonics::add(old, s, out);
+    }
+    #[cfg(not(feature = "m1-vocoder"))]
+    fn voiced(old: &Spectrum, s: &Spectrum, out: &mut [f64; 160]) {
+        Self::reference_voiced(old, s, out);
+    }
+    #[cfg(any(test, not(feature = "m1-vocoder")))]
+    fn reference_voiced(old: &Spectrum, s: &Spectrum, out: &mut [f64; 160]) {
         for l in 1..=s.n.max(old.n) {
             let h = l as f64;
             if s.voiced[l] && old.voiced[l] && l < 8 && (s.omega - old.omega).abs() < 0.1 * s.omega
@@ -284,8 +318,6 @@ impl Synth {
                 }
             }
         }
-        self.prev = s;
-        out.map(|v| (v.clamp(-32767., 32767.) / 32768.) as f32)
     }
 }
 
@@ -394,6 +426,54 @@ mod tests {
         let bits = crate::p25::fec::imbe(&input).unwrap();
         let mut d = Synth::default();
         compare(IMBE_REF, |_| d.imbe(&bits), 0.001);
+    }
+    #[test]
+    #[ignore = "single-threaded vocoder profile, run in release with --nocapture"]
+    fn vocoder_bench() {
+        use std::{hint::black_box, time::Instant};
+        // Time complete 20 ms frames and individual synthesis steps.
+        fn time(name: &str, mut step: impl FnMut(usize)) {
+            for i in 0..128 {
+                step(i);
+            }
+            let mut times = [0.; 3];
+            for t in &mut times {
+                let start = Instant::now();
+                for i in 0..4096 {
+                    step(i);
+                }
+                *t = start.elapsed().as_secs_f64() * 1e6 / 4096.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!("{name} median {:.3} us per frame", times[1]);
+        }
+        let input = b"101122122100120123301220222131103000331132120101233202130230223001223032"
+            .map(|d| d - b'0');
+        let bits = crate::p25::fec::imbe(&input).unwrap();
+        let mut d = Synth::default();
+        time("IMBE", |_| {
+            black_box(d.imbe(black_box(&bits)));
+        });
+        let mut d = Synth::default();
+        time("AMBE", |i| {
+            black_box(d.ambe(black_box([50 + i % 9, 11, 20, 233, 62, 17, 6, 3, 5])));
+        });
+        let previous = d.prev.clone();
+        d.ambe([52, 11, 20, 233, 62, 17, 6, 3, 5]);
+        let next = d.prev.clone();
+        time("voiced", |_| {
+            let mut out = [0.; 160];
+            Synth::voiced(black_box(&previous), black_box(&next), &mut out);
+            black_box(out);
+        });
+        time("noise/FFT", |_| {
+            let mut out = [0.; 160];
+            d.unvoiced(black_box(&next), &mut out);
+            black_box(out);
+        });
+        time("AMBE varying pitch/voicing", |i| {
+            black_box(d.ambe(black_box([i % 120, (i * 7) % 32, 20, 233, 62, 17, 6, 3, 5])));
+        });
     }
     #[test]
     fn pitch_range() {

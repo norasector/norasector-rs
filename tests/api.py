@@ -63,6 +63,20 @@ if sys.argv[1:] in (["cold"], ["offline"]):
 
 if sys.argv[1:] == ["history"]:
     public = os.environ["READ_KEY"]
+    marks = dict(system_id=system, site="primary", links=[[101,102]],
+                 air_held=[[101,12000,21000],[encrypted,12000,21000],[9999,15000,10000],[102,12000,0]])
+    request("/api/patches", public, marks, 403)
+    request("/api/patches", WRITER, marks)
+    groups = request("/api/patches", public)
+    assert groups == [dict(system_id=system, supergroup=101, members=[102])]
+    status = request("/api/patches?status=true", public)
+    assert status["patches"] == groups
+    mark, = status["air_held"]
+    assert mark["system_id"] == system and mark["tgid"] == 101
+    assert mark["age_ms"] >= 12000 and 0 < mark["remaining_ms"] <= 21000
+    del marks["air_held"]
+    request("/api/patches", WRITER, marks)
+    assert request("/api/patches?status=true", public)["air_held"] == []
     keys = os.environ["HISTORY_KEYS"].split(",")
     route = f"/recordings/s{system}c{tg}"
     recent = f"/api/recordings/recent?system_id={system}&tgids={tg}"
@@ -153,7 +167,16 @@ assert item["source_ids"] == [src] and len(item["speakers"]) == 1
 assert item["transcription"] == tx["transcription"]
 assert request(item["file_url"]) == b"fixture"
 assert item == request(f"/api/recordings/recent?system_id={system}&tgids={tg}")[0]
-assert request("/activity/last-seen")
+# The channel browser needs six-day-old traffic, but not calls older than a week.
+for tgid, hours in [(102, 150), (103, 169)]:
+    old = dict(system_id=system, tgid=tgid, timestamp=(now - timedelta(hours=hours)).isoformat(), length_ms=1200)
+    data = (b"--nora\r\nContent-Type: application/json\r\n\r\n" + json.dumps(old).encode() +
+            b"\r\n--nora\r\nContent-Type: audio/m4a\r\n\r\nfixture\r\n--nora--\r\n")
+    request("/recordings", WRITER, data, mime="multipart/form-data; boundary=nora")
+ages = {(r["system_id"], r["tgid"]): r["last_seen_ms"] for r in request("/activity/last-seen")}
+assert ages[system, tg] < 60_000
+assert 150 * 3600_000 <= ages[system, 102] < 151 * 3600_000
+assert (system, 103) not in ages
 query = f"/api/transcribe/recordings?single_src=true&src_id_min={src}&src_id_max={src}&has_transcription=true&diverse=true"
 assert len(request(query,ADMIN)["recordings"]) == 1
 proposal = dict(system_id=system,src_id=src,proposed_alias="Test unit",confidence=0.88,reasoning="test")

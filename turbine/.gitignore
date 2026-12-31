@@ -4,4 +4,8 @@
 *.log
 /turbine.yaml
 /radio.yaml
+/events/
+/signaling/
+signals-*.jsonl.gz
+p25-*.json
 __pycache__/

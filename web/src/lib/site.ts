@@ -23,6 +23,7 @@ function httpsLink<T extends { url: string }>(config?: T | null): T | null {
 export const support = httpsLink<Support>(site.support);
 const story = httpsLink<Feature>(site.feature);
 export const feature = story?.title?.trim() ? story : null;
+export const citywideDispatch: Record<string, number[]> = site.citywideDispatch;
 
 export function speakerLabel(alias?: string, channel?: string): string | undefined {
   const prefix = site.dispatchPrefix;

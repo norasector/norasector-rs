@@ -21,6 +21,10 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| setting("APP_MODE", "home"));
     tracing::info!(%mode,"Starting NoraSector");
+    // The standalone tuner needs to close WebRTC peers before the process exits.
+    if mode == "tuner" {
+        return run(&mode).await;
+    }
     tokio::select! {
         result = run(&mode) => result,
         _ = shutdown() => Ok(())

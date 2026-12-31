@@ -87,15 +87,49 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut path = "turbine.yaml".to_string();
     let mut capture = None;
+    let mut history = None;
+    let mut signals = None;
+    let mut publish_patches = false;
+    let mut tones = vec![];
     let mut home = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-config" | "--config" => path = args.next().context("missing YAML path")?,
             "--home" => home = true,
+            "--publish-patches" => publish_patches = true,
             "-debug" | "--debug" => DEBUG.store(true, Ordering::Relaxed),
             "--capture" => capture = Some(PathBuf::from(args.next().context("missing IQ path")?)),
+            "--event-history" => {
+                history = Some(PathBuf::from(
+                    args.next().context("missing event directory")?,
+                ))
+            }
+            "--signal-history" => {
+                signals = Some(PathBuf::from(
+                    args.next().context("missing signal directory")?,
+                ))
+            }
+            "--watch-tones" | "--watch-holds" => {
+                let mode = if arg == "--watch-holds" {
+                    p25::Watch::Hold
+                } else {
+                    p25::Watch::Dispatch
+                };
+                for channel in args
+                    .next()
+                    .context("missing system:talkgroup list")?
+                    .split(',')
+                {
+                    let (sys, tg) = channel
+                        .split_once(':')
+                        .context("expected system:talkgroup")?;
+                    tones.push((sys.parse::<u32>()?, tg.parse::<u16>()?, mode));
+                }
+            }
             "-h" | "--help" | "-help" => {
-                println!("turbine [-config turbine.yaml] [-debug] [--home] [--capture new.cs8]");
+                println!(
+                    "turbine [-config turbine.yaml] [-debug] [--home] [--capture new.cs8] [--event-history DIR [--signal-history DIR] [--watch-tones SYSTEM:TGID,...] [--watch-holds SYSTEM:TGID,...]] [--publish-patches]"
+                );
                 return Ok(());
             }
             _ if arg.starts_with("-config=") || arg.starts_with("--config=") => {
@@ -109,15 +143,50 @@ fn main() -> Result<()> {
     if home {
         cfg.use_home_outputs()?;
     }
+    let raw_only = cfg.device == "hackrf" && !cfg.record_location.as_os_str().is_empty();
+    anyhow::ensure!(
+        signals.is_none() || (history.is_some() && !raw_only),
+        "--signal-history requires --event-history and decoded input"
+    );
+    for &(id, tg, _) in &tones {
+        anyhow::ensure!(
+            history.is_some()
+                && (1..u16::MAX).contains(&tg)
+                && cfg.systems.iter().any(|s| s.id == id),
+            "tone watches require --event-history and a configured system:talkgroup"
+        );
+    }
+    let patch_server = if publish_patches {
+        let recording = cfg
+            .recording
+            .as_ref()
+            .context("--publish-patches requires a recording server")?;
+        anyhow::ensure!(
+            cfg.device != "file"
+                && cfg.record_location.as_os_str().is_empty()
+                && !recording.server.is_empty(),
+            "--publish-patches requires a live receiver and recording server"
+        );
+        Some(recording.server.as_str())
+    } else {
+        None
+    };
     let (metrics, writer) = metrics::Metrics::start(&cfg.influxdb)?;
     let mut systems: Vec<Box<dyn RadioSystem>> = vec![];
     for s in &cfg.systems {
         match s.system_type.as_str() {
-            "p25" => systems.push(p25::receiver(cfg.band(), s, metrics.clone())),
+            "p25" => systems.push(p25::receiver(
+                cfg.band(),
+                s,
+                metrics.clone(),
+                history.as_deref(),
+                signals.as_deref(),
+                &tones,
+                patch_server,
+            )?),
             other => bail!("unsupported system type {other}"),
         }
     }
-    let raw_only = cfg.device == "hackrf" && !cfg.record_location.as_os_str().is_empty();
     let mut file = if raw_only {
         Some(fs::File::create(&cfg.record_location)?)
     } else {

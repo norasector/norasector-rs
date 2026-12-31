@@ -138,7 +138,12 @@ async fn store(
         .arg(uuid::Uuid::new_v4().to_string())
         .arg(s.recent_recordings)
         .arg(topic);
+    // A late upload or an in-flight preload must not restore expired audio links.
+    let cutoff = s.recording_retention.map(|age| chrono::Utc::now() - age);
     for call in calls {
+        if cutoff.is_some_and(|t| call.timestamp < t) {
+            continue;
+        }
         cmd.arg(call.timestamp.timestamp_micros())
             .arg(serde_json::to_vec(call)?);
     }

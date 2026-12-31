@@ -1,0 +1,37 @@
+# Two versions behind the same API and Redis. Only their UDP ports differ.
+x-tuner: &tuner
+  APP_MODE: tuner
+  REDISHOST: redis:6379
+  EXTERNALIP: 127.0.0.1
+  TUNER_HANDOFF: "true"
+  HTTPPORT: "8180"
+
+services:
+  scanner:
+    environment:
+      APP_MODE: api
+  audio:
+    image: norasector:${IMAGE_TAG}
+    environment:
+      APP_MODE: ingester
+      REDISHOST: redis:6379
+    ports: ["127.0.0.1:19642:8642/udp"]
+  legacy:
+    image: norasector:${IMAGE_TAG}
+    environment:
+      <<: *tuner
+      TUNER_HANDOFF: "false"
+      UDPMUXPORT: "19184"
+    ports: ["127.0.0.1:19184:19184/udp"]
+  blue:
+    image: norasector:${IMAGE_TAG}
+    environment:
+      <<: *tuner
+      UDPMUXPORT: "19181"
+    ports: ["127.0.0.1:19181:19181/udp", "127.0.0.1:19180:8180"]
+  green:
+    image: norasector:${IMAGE_TAG}
+    environment:
+      <<: *tuner
+      UDPMUXPORT: "19182"
+    ports: ["127.0.0.1:19182:19182/udp", "127.0.0.1:19183:8180"]

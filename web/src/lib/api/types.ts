@@ -13,6 +13,7 @@ export interface Department {
 
 export interface System {
   id: number;
+  name?: string;
   departments: Record<string, Department>;
 }
 
@@ -32,6 +33,8 @@ export interface Speaker {
   pos: number;
   tag?: string;
   emergency?: boolean;
+  priority_broadcast?: boolean;
+  broadcast_patch?: { origin: number; members: number[] };
 }
 
 export interface Recording {

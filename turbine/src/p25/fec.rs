@@ -139,6 +139,10 @@ pub fn correct(data: &mut [u8], parity: usize, missing: &[usize]) -> bool {
     (1..=parity).all(|i| f.eval(data, f.exp[i]) == 0)
 }
 
+#[cfg(feature = "m1")]
+pub use super::m1::{nid, tsbk};
+
+#[cfg(not(feature = "m1"))]
 pub fn nid(dibits: &[u8]) -> Option<(u16, u8)> {
     let raw = dibits.iter().fold(0u64, |a, &d| a << 2 | d as u64);
     if raw >> 1 == 0 {
@@ -157,6 +161,7 @@ pub fn nid(dibits: &[u8]) -> Option<(u16, u8)> {
     ((raw & 1 != 0) == matches!(duid, 5 | 10)).then_some((data >> 4, duid))
 }
 
+#[cfg(not(feature = "m1"))]
 pub fn tsbk(input: &[u8]) -> Option<[u8; 12]> {
     const TABLE: [[u8; 4]; 4] = [[2, 12, 1, 15], [14, 0, 13, 3], [9, 7, 10, 4], [5, 11, 6, 8]];
     let mut path = [[0; 4]; 49];
@@ -289,7 +294,7 @@ pub fn imbe(d: &[u8]) -> Option<[u8; 88]> {
     (errors < 10).then_some(bits)
 }
 
-pub fn clear_voice(duid: u8, data: &[u8]) -> Option<(u32, u32)> {
+pub fn clear_voice(duid: u8, data: &[u8]) -> Option<(u32, u32, bool)> {
     if data.len() != 784 {
         return None;
     }
@@ -299,14 +304,16 @@ pub fn clear_voice(duid: u8, data: &[u8]) -> Option<(u32, u32)> {
         hamming(x, &[14, 13, 11, 7, 3, 12, 8, 4, 2, 1]) as u8
     });
     if duid == 10 {
-        return (correct(&mut s, 8, &[]) && (s[12] << 2 | s[13] >> 4) == 0x80).then_some((0, 0));
+        return (correct(&mut s, 8, &[]) && (s[12] << 2 | s[13] >> 4) == 0x80)
+            .then_some((0, 0, false));
     }
     if !correct(&mut s, 12, &[]) || s[0] != 0 || s[1] >> 4 != 0 || s[2] & 1 != 0 {
         return None;
     }
     let group = ((s[5] as u32 & 15) << 12) | ((s[6] as u32) << 6) | s[7] as u32;
     let src = s[8..12].iter().fold(0, |a, &x| a << 6 | x as u32);
-    (group != 0).then_some((group, src))
+    // The first two service-option bits are emergency and protected voice.
+    (group != 0).then_some((group, src, s[2] & 2 != 0))
 }
 
 // OP25 p25p2_vf.cc. Extended Golay adds even parity to row zero.

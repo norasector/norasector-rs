@@ -5,37 +5,48 @@ use std::{f64::consts::TAU, ffi::c_void, fs, net::UdpSocket, process::Command, t
 use uuid::Uuid;
 
 fn iq(both: bool) -> Vec<u8> {
-    let frames: Vec<_> = include_str!("data/p25.dibits")
-        .lines()
-        .map(str::as_bytes)
-        .collect();
-    let carriers = [200000., -212500., 300000.].map(|freq| {
-        (0..80)
+    wideband(both, 1_000_000)
+}
+
+fn wideband(both: bool, rate: usize) -> Vec<u8> {
+    let (cc, voice) = include_str!("data/p25.dibits")
+        .trim()
+        .split_once('\n')
+        .unwrap();
+    modulate(both, rate, [cc.as_bytes(), voice.as_bytes()], false)
+}
+
+fn modulate(both: bool, rate: usize, frames: [&[u8]; 2], tdma: bool) -> Vec<u8> {
+    let period = rate / 12500;
+    let offset = if tdma { 75000. } else { -212500. };
+    let carriers = [200000., offset, 300000.].map(|freq| {
+        (0..period)
             .map(|i| {
-                let (s, c) = (TAU * freq * i as f64 / 1e6).sin_cos();
+                let (s, c) = (TAU * freq * i as f64 / rate as f64).sin_cos();
                 C::new(c as f32, s as f32)
             })
             .collect::<Vec<_>>()
     });
     let mut phase = [C::new(1., 0.); 2];
-    let mut last = usize::MAX;
-    let mut raw = Vec::with_capacity(2_000_000);
-    for i in 0usize..1_000_000 {
-        let j = i * 4800 / 1_000_000;
-        if j != last {
-            for k in 0..2 {
+    let mut last = [usize::MAX; 2];
+    let baud = [4800, if tdma { 6000 } else { 4800 }];
+    let mut raw = Vec::with_capacity(rate * 2);
+    for i in 0..rate {
+        for k in 0..2 {
+            let j = i * baud[k] / rate;
+            if j != last[k] {
                 let d = frames[k][j % frames[k].len()] - b'0';
                 phase[k] *= C::new(
                     if d & 1 == 0 { 1. } else { -1. },
                     if d & 2 == 0 { 1. } else { -1. },
                 ) * std::f32::consts::FRAC_1_SQRT_2;
+                last[k] = j;
             }
-            last = j;
         }
-        let z = phase[0] * carriers[0][i % 80] + phase[1] * carriers[1][i % 80];
+        let z = phase[0] * carriers[0][i % period] + phase[1] * carriers[1][i % period];
         // A second site advertising the same call on a distinct control.
         let z = if both {
-            (z + phase[0] * carriers[2][i % 80]) * 35.
+            (z + phase[0] * carriers[2][i % period]) * 35.
         } else {
             z * 45.
         };
@@ -79,6 +90,42 @@ fn phase_one_to_udp() {
     run(&iq(false), 851537500, None);
 }
 
+// patch.dibits uses m1/tests/replay.py's trellis and CRC with a Motorola
+// ADD [supergroup, 0x3456, 0x3456, supergroup]. The second line also
+// includes grants() for the clear and encrypted Phase II slot pair.
+#[test]
+fn patched_voice_reaches_both_outputs_once_per_group() {
+    let (cc, voice) = include_str!("data/p25.dibits")
+        .trim()
+        .split_once('\n')
+        .unwrap();
+    let (add, tdma) = include_str!("data/patch.dibits")
+        .trim()
+        .split_once('\n')
+        .unwrap();
+    let control = format!("{add}{cc}");
+    let input = modulate(
+        true,
+        1_000_000,
+        [control.as_bytes(), voice.as_bytes()],
+        false,
+    );
+    check(&input, 851537500, Some(851637500), 0x1234, 0xabcdef, true);
+    let voice: Vec<_> = include_bytes!("data/tdma.dibits")
+        .iter()
+        .copied()
+        .filter(u8::is_ascii_digit)
+        .collect();
+    let input = modulate(false, 1_000_000, [tdma.as_bytes(), &voice], true);
+    check(&input, 851537500, None, 100, 0x10203, true);
+}
+
+#[cfg(feature = "channelizer")]
+#[test]
+fn wideband_phase_one_to_udp() {
+    run(&wideband(false, 12_000_000), 851537500, None);
+}
+
 #[test]
 fn same_packets_and_recording_when_both_sites_carry_the_call() {
     let input = iq(true);
@@ -96,6 +143,18 @@ fn fallback_only_audio_survives_end_of_input() {
 }
 
 fn run(input: &[u8], primary: i64, fallback: Option<i64>) -> (Vec<Vec<u8>>, Vec<u8>) {
+    check(input, primary, fallback, 0x1234, 0xabcdef, false)
+}
+
+fn check(
+    input: &[u8],
+    primary: i64,
+    fallback: Option<i64>,
+    group: u32,
+    source: u32,
+    patched: bool,
+) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let rate = input.len() / 2; // one second of interleaved I,Q
     let extra = fallback
         .map(|f| format!("   fallback_control_freqs: [{f}]\n"))
         .unwrap_or_default();
@@ -112,7 +171,7 @@ fn run(input: &[u8], primary: i64, fallback: Option<i64>) -> (Vec<Vec<u8>>, Vec<
         &config,
         format!(
             "playback_location: iq
-sample_rate: 1000000
+sample_rate: {rate}
 center_freq: 851337500
 output_rate: 24000
 systems:
@@ -131,11 +190,46 @@ recording:
     let result = Command::new(env!("CARGO_BIN_EXE_turbine"))
         .current_dir(&dir)
         .args(["-debug", "-config", "rx.yaml"])
+        .args(if patched {
+            &["--event-history", "events", "--signal-history", "signals"][..]
+        } else {
+            &[]
+        })
         .output()
         .unwrap();
 
     let logs = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{logs}");
+    if patched {
+        use std::io::Read;
+        let mut records = vec![];
+        for entry in fs::read_dir(dir.join("signals/939-primary")).unwrap() {
+            let mut gzip =
+                flate2::read::MultiGzDecoder::new(fs::File::open(entry.unwrap().path()).unwrap());
+            let mut lines = String::new();
+            gzip.read_to_string(&mut lines).unwrap();
+            for line in lines.lines() {
+                let batch: serde_json::Value = serde_json::from_str(line).unwrap();
+                records.extend(batch["records"].as_array().unwrap().iter().cloned());
+            }
+        }
+        assert!(records.iter().any(|r| r["kind"] == "control"));
+        assert!(
+            records
+                .iter()
+                .any(|r| r["kind"] == "voice" && r["group"] == group)
+        );
+        assert!(records.iter().any(|r| {
+            r["kind"] == "status"
+                && r["links"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|link| link[1] == group && link[2] == 0x3456)
+        }));
+    } else {
+        assert!(!dir.join("signals").exists());
+    }
     if let Some(f) = fallback {
         assert!(
             logs.contains(&format!("TSBK decoded frequency={f} ")),
@@ -148,6 +242,7 @@ recording:
         );
     }
     let mut packets = vec![];
+    let mut member = vec![];
     let mut err = 0;
     let dec = unsafe { opus_decoder_create(24000, 1, &mut err) };
     assert_eq!(err, 0);
@@ -157,9 +252,17 @@ recording:
     while let Ok(n) = socket.recv(&mut buf) {
         assert_eq!(u16::from_le_bytes([buf[0], buf[1]]) as usize, n - 2);
         let f = Frame::decode(&buf[2..n]).unwrap();
+        if patched && f.group == 0x3456 {
+            assert_eq!(
+                (f.system, f.source, f.seq),
+                (939, source, member.len() as u64)
+            );
+            member.push(f.opus);
+            continue;
+        }
         assert_eq!(
             (f.system, f.group, f.source, f.seq),
-            (939, 0x1234, 0xabcdef, seq)
+            (939, group, source, seq)
         );
         let ts = f.ts.unwrap();
         let stamp = ts.seconds * 1000000000 + ts.nanos as i64;
@@ -186,7 +289,13 @@ recording:
     unsafe {
         opus_decoder_destroy(dec);
     }
-    assert!(us >= 540000 && energy > 0., "{logs}");
+    assert!(
+        us >= if group == 100 { 400000 } else { 540000 } && energy > 0.,
+        "{logs}"
+    );
+    if patched {
+        assert_eq!(member, packets, "member audio differs from supergroup");
+    }
     let mut day = dir.join("calls/939");
     for _ in 0..3 {
         day = fs::read_dir(day).unwrap().next().unwrap().unwrap().path();
@@ -197,14 +306,29 @@ recording:
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|v| v == "wav"))
         .collect();
-    assert_eq!(files.len(), 1);
-    let wav = &files[0];
-    let timeline: serde_json::Value =
-        serde_json::from_slice(&fs::read(wav.with_extension("json")).unwrap()).unwrap();
+    assert_eq!(files.len(), if patched { 2 } else { 1 }, "{logs}");
+    let metadata = |path: &std::path::Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap()
+    };
+    let wav = files.iter().find(|p| metadata(p)["tgid"] == group).unwrap();
+    let timeline = metadata(wav);
     assert_eq!(timeline["length_ms"], us / 1000);
-    assert_eq!(timeline["source_ids"], serde_json::json!([0xabcdef]));
-    assert_eq!(timeline["tgid"], 0x1234);
+    assert_eq!(timeline["source_ids"], serde_json::json!([source]));
+    assert_eq!(timeline["tgid"], group);
+    assert!(timeline.get("patch_sources").is_none());
     let bytes = fs::read(wav).unwrap();
+    if patched {
+        let alias = files
+            .iter()
+            .find(|p| metadata(p)["tgid"] == 0x3456)
+            .unwrap();
+        let copy = metadata(alias);
+        assert_eq!(copy["patch_sources"], serde_json::json!([group]));
+        assert_eq!(copy["speakers"], timeline["speakers"]);
+        assert_eq!(copy["length_ms"], timeline["length_ms"]);
+        assert_ne!(copy["correlation_id"], timeline["correlation_id"]);
+        assert_eq!(fs::read(alias).unwrap(), bytes);
+    }
     let offset = bytes.windows(4).position(|s| s == b"fmt ").unwrap();
     assert_eq!(
         u32::from_le_bytes(bytes[offset + 12..offset + 16].try_into().unwrap()),

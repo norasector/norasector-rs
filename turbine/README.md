@@ -15,6 +15,9 @@ This port follows [Go Turbine at 0695486](https://github.com/norasector/turbine/
 [Receiver replay results](PERFORMANCE.md) include a comparison of the Opus
 payloads and talkgroup metadata.
 
+For the experimental Apple Silicon receiver, assembly modem and shared
+12 MS/s channelizer, see [Turbine on the M1](m1/README.md).
+
 ## Planning one capture
 
 Look up the primary control, alternate control and voice frequencies for
@@ -183,6 +186,9 @@ recording:
 ```
 
 Each call closes after two seconds of inactivity or 120 seconds of audio.
+A confirmed three-beep dispatch alert also starts a new recording at the
+first beep, even if the speaker stays the same. An incomplete sequence
+stays in the original call.
 Calls under 400 ms are discarded. Source positions use seconds of recorded
 audio. Uploads send metadata and AAC in M4A to `/recordings`. After the
 upload succeeds, transcription receives the shared WAV path and correlation
@@ -246,10 +252,215 @@ memory and packet timing measurements.
    An output that falls behind can drop its own segments. Shutdown
    logs queue drops and receiver totals.
 
+## P25 patches and announcements
+
+Turbine tracks talkgroups that a dispatcher temporarily combines into a
+supergroup. It reads Motorola regroup adds and deletes (MFID 0x90) and
+clear group-addressed Harris regroup commands (MFID 0xA4) from CRC-checked
+control blocks and supported Phase II associated signaling. The receiver
+keeps separate membership for each system, site and network access code.
+Repeated announcements refresh each member independently. A delete or
+reassignment takes effect immediately. Members expire after 20 seconds
+of input without a refresh, including during file replay.
+
+Turbine decodes the assigned voice carrier once. It sends the audio to
+the on-air talkgroup and each announced member, before primary/fallback
+site selection. A call on a member alone stays on that member. Each
+destination has its own UDP sequence and recording under the existing
+single-talkgroup protocol. Patches therefore increase Opus encoding,
+recording storage and uploads. A local recording's JSON lists original
+talkgroups in `patch_sources` when it includes relayed audio. The optional
+`emergency` field records a detected emergency indication. Older servers
+can ignore these fields and still receive the call under each talkgroup.
+
+Look for `P25 patch add`, `P25 patch delete`, `P25 patch expired` and
+`P25 emergency grant` on stderr. The sample counter follows radio time.
+`unix_ms` records processing time, including during replay. A one-way
+announcement reaches the member channels when the system signals the
+regroup. An alert tone, a radio ID or an emergency flag alone cannot
+identify those members. Turbine ignores individual radio regroup commands
+and never silences other channels based on an emergency flag.
+
+### Live patch display
+
+With a live radio, a recording server and the recording key in
+`NORASECTOR_API_KEY`, add `--publish-patches` to show **Patched with**
+on the scanner. File replay cannot publish. This option is independent
+of event capture and audio routing.
+
+The receiver posts the full set of talkgroup pairs to `/api/patches`
+on each change and every five seconds. A background thread handles HTTP.
+Each snapshot contains the system, site role, talkgroup numbers and any
+confirmed air-hold timings. Individual radio IDs stay on the receiver.
+The API filters the pairs against the playable catalog. Each site's
+snapshot expires after 15 seconds without an update. A connected,
+visible browser checks for changes every four seconds, including during
+silence. Listeners keep their original channels and priority selection.
+
+### Air held
+
+With event history, tone watches and live patch publication enabled, the
+receiver can also report a repeated channel marker. Use `--watch-holds`
+for channels that should only display holds. Reserve `--watch-tones` for
+channels that also need three-beep priority detection and general tone
+capture. Each flag accepts a comma-separated list of `SYSTEM:TGID` pairs.
+Use separate groups for each list.
+
+Two roughly half-second 687.5 Hz tones on the same on-air group and NAC
+from the same source must recur 10 or 20 seconds apart (±750 ms). Speech
+can mask an intervening marker. Each 20 ms frame contributes at most once,
+using AMBE tone ID 22 when present and the acoustic detector otherwise.
+A coded marker can span up to four missing frames. It still requires 18
+observed frames of tone and cannot exceed 32 frames including gaps.
+The display measures elapsed time from the first detected marker and clears
+23 seconds after the last one. It can lag a spoken release or expire during
+extended speech. Markers do not trigger broadcasts or alter playback.
+
+When a watched member receives audio through a patch, the receiver watches
+the on-air supergroup for holds as well. Both the display and the signaling
+journal follow the same one-way links as the audio. A direct member call
+cannot set a hold on the other members. Removing a link removes any
+inherited hold from the next snapshot. Patch membership never enables
+three-beep detection on another group.
+
+The receiver includes optional `air_held` triples of talkgroup, elapsed
+milliseconds and remaining milliseconds in its ordinary snapshot. The
+scanner requests `GET /api/patches?status=true` for both lists. The existing
+`GET /api/patches` response stays a bare array for older clients. Deploy
+the compatible API before turning on marker publication.
+
+### Automatic event history
+
+Enable event capture explicitly. For example, with an existing radio
+configuration for system 42, monitor two dispatch groups for possible tones.
+
+```sh
+./target/release/turbine -config radio.yaml --event-history ./events --watch-tones 42:101,42:102
+python3 -B tools/p25_events.py ./events/42-primary --groups 101 102
+```
+
+The second command reads the latest finished event. Give it a JSON path
+to review a specific event. Omit `--groups` for all talkgroups. The report
+shows the serving site and its neighbors, control changes, gaps of at least
+one second between valid control messages, grant priority codes, patch
+membership and decoded audio activity by second relative to the trigger.
+A grant update can repeat an assignment many times. It is not a call count.
+The timeline lists on-air groups before redistribution to patch members.
+Silence on a receiver cannot establish that dispatch blocked a channel.
+
+With `--event-history DIR`, each site keeps 60 seconds of decoded signaling
+in memory. A new patch member, emergency indication or optional tone
+candidate saves the preceding and following 60 seconds. Repeated patch
+announcements refresh existing members without triggering captures.
+Nearby triggers share a file and extend the end of the window. Processing
+continues during disk writes. Files are marked `partial` for missing startup
+history, early shutdown or history overflow. The sample clock determines
+window boundaries. Wall timestamps indicate processing time during replay.
+
+Tone detection runs only on the listed on-air talkgroups. A stable, strong
+single frequency between 350 and 3200 Hz lasting at least 300 ms can
+trigger a review. Other steady sounds can qualify and short or alternating
+alerts can be missed. This general trigger is for review only.
+
+### Continuous signaling history
+
+Add `--signal-history` alongside event capture to keep a rolling history
+even when nothing triggered a snapshot. Use a separate private location
+outside the recording spool. Each receiver site has its own directory.
+
+```sh
+./target/release/turbine -config radio.yaml --event-history ./events \
+  --signal-history ./signaling --watch-tones 42:101,42:102
+python3 -B tools/p25_signals.py ./signaling/42-primary \
+  --recording 42/101/20261227T221500.000000Z.m4a --length-ms 13500
+python3 -B tools/p25_signals.py ./signaling/42-primary \
+  --at 2026-12-27T14:15:00-08:00 --group 101 --before 60 --after 120
+```
+
+The lookup reads a recording file URL or object key locally. It never
+downloads audio. The default window starts 30 seconds before the recording
+and ends 150 seconds after its start. Adjust it up to 900 seconds total.
+The timeline uses seconds relative to the requested time. Activity totals
+cover the entire window, including other calls. For a patched member the
+report also includes its on-air supergroup. Each status link contains
+`[NAC, supergroup, member]`.
+
+`status_at_start` and `status_timeline` show receiver patch and hold
+state sampled about once per second and on patch or marker updates.
+The live hold indicator needs two aligned markers and has an expiry timer.
+It can start after a spoken hold and persist briefly after a release.
+Watched groups and their active supergroups have hold detection.
+Supply the recording's
+`length_ms` as `--length-ms` to match its first audio buffer and count
+decoded audio across pauses. `air_held_overlap` reports whether the
+receiver indicated a hold for that group during this span. A null value
+means the lookup couldn't establish an answer. If the final buffer falls
+outside the window, increase `--after`. This lookup leaves the uploaded
+recording metadata unchanged.
+
+The journal stores decoded control blocks, grants, patch commands and
+transitions, Phase II associated signaling (MAC types 3, 4 and 6) on
+followed channels, voice timing, emergency indicators, tone IDs and
+detector events. It excludes audio samples, raw IQ and PTT bodies. The
+files contain radio IDs and are private. The lookup omits radio IDs.
+Coverage depends on what the selected site actually transmitted and the
+receiver decoded. Check `partial`, `warnings` and `control_gaps` before
+interpreting silence. A session change, dropped records, incomplete file
+or gap in reception can leave a window incomplete.
+
+The existing background writer appends complete gzip members about every
+three seconds or after 2,048 records. Each contains a JSON line with
+session, sequence, sample rate, drop counters and timestamped records.
+UTC segments rotate every 15 minutes. Each site keeps up to 30 days or
+8 GiB, whichever comes first. Writes pause to preserve 5 GiB of disk
+space and resume automatically. The next successful batch reports lost
+records. Event snapshots rotate separately. The sample clock is relative
+to the session. Wall time during file replay is the processing time.
+
+### Three-beep dispatch broadcasts
+
+On watched groups a separate detector looks for three isolated 1 kHz pulses
+lasting 180–340 ms with starts 440–560 ms apart. It buffers the possible
+opening, typically for 1.3 seconds, then marks the buffered Opus frames and
+the same transmission with `priority_broadcast` (field 8). The mark ends
+on a source or frequency change, a gap over 500 ms or after 45 seconds.
+A speaker marker identifies the matching recording when the source is known.
+The channel identifies where the broadcast was received. A dispatcher can
+send the announcement on several channels for an incident in one precinct.
+The detector does not infer an emergency flag, patch membership or incident type.
+
+When the third pulse confirms an alert, Turbine also checks the patch table
+for that site and NAC. If other dispatch groups watched with `--watch-tones`
+are linked to the on-air group, the marked speaker carries a `broadcast_patch`
+object with the on-air `origin` and the other watched `members`. The recorder
+saves that snapshot on the original and the routed copies. A later patch
+change does not change the origin. Older recordings remain valid without it.
+
+To enable cross-channel delivery, set the tuner's `PRIORITY_DISPATCH` to
+an explicit system-to-talkgroup map such as `{"42":[101,102]}`. Each system
+defines one audience. Only listeners already tuned to a listed channel on
+that system receive the relay. The first marked path wins across copies.
+Ordinary tuning and pins resume after the call. Omit the setting to disable
+cross-channel delivery. Upgrade the ingester and tuner before the receiver.
+
+The event summary includes `priority_within_3s` for each recognized sequence.
+Compare the three seconds on either side of confirmation with ordinary traffic.
+It reports control manufacturer/opcode counts, grant priorities, emergency
+indications, regroup commands, associated channel codes and AMBE tone IDs.
+ID 32 maps to 1 kHz in the Phase II decoder. A decoded tone code is separate
+from the acoustic test. MAC codes show the channel, PDU type and first
+structure opcode. The local event file includes CRC-checked signaling
+structures on watched groups for closer inspection.
+
+Each system and site keeps its latest 100 event files under `DIR`.
+Treat them as private. They contain control blocks, radio IDs and timing
+metadata. Audio and raw IQ stay out of these files. Turbine writes them
+locally with owner-only permissions and excludes them from the upload queue.
+
 ## Scope and checks
 
 The receiver supports standard and explicit grants and Motorola regroup
-grants. It follows the granted talkgroup without expanding patch membership.
+grants. It does not need a fixed patch mapping in the YAML.
 Phase I requires verified clear signaling. Phase II follows Go's late-entry
 behavior and forwards received speech while encryption status is unknown.
 Encrypted signaling mutes the call. Damaged or late signaling can therefore
@@ -263,6 +474,7 @@ this port. P25 uses fixed on-air rates. Legacy YAML fields such as
 cover damaged signaling, adjacent clear and encrypted slots, OP25 sample
 vectors, transfer boundaries, source changes, every output rate, a
 multi-carrier IQ replay through a real UDP socket and Opus decoder,
+Phase I and II patched calls through UDP and local recording,
 site selection with overlapping and missing calls, local
 recording, retry after an HTTP failure, InfluxDB batching and UDP pacing.
 

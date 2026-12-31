@@ -100,6 +100,7 @@ Use `site/web/src/site.json` to feature an article or enable the Donate link and
 ```json
 {
   "dispatchPrefix": "RPD",
+  "citywideDispatch": { "42": [101, 102, 103, 104] },
   "feature": {
     "title": "How the scanner works",
     "url": "https://example.org/blog/receiver"
@@ -117,6 +118,8 @@ Use `site/web/src/site.json` to feature an article or enable the Donate link and
 The featured article opens in a new tab from the welcome screen and the NoraSector menu. Omit `feature` or set it to `null` to remove it.
 
 The optional `dispatchPrefix` turns a speaker labeled `Dispatch` on `RPD North` into `North Dispatch`. Omit the prefix to display aliases unchanged. Set `support` to `null` to leave contributions disabled.
+
+For citywide priority recordings, set `citywideDispatch` to the full list of dispatch talkgroups per system. Include those same groups in Turbine’s `--watch-tones` list. The recording and replay views show the originating channel only when the saved alert patch covers that whole list. An empty map, a partial patch or a recording without that snapshot keeps the ordinary priority label. This setting does not change live routing or the listener’s channel selection.
 
 Run `WEB_OVERLAY=site/web ./setup` to build with those files locally. Set the variable for each rebuild. Plain `./setup` builds the default UI. For Fly use the same build argument described above. The catalog is selected independently.
 
@@ -165,6 +168,30 @@ primary_region = "ord"
 
 Give the API and tuner the same catalog, and all services the same Redis. Assign UDP 50000 and the dedicated IPv4 to the tuner, UDP 51820 and WireGuard to the ingester, HTTP 8090 to the API and HTTP 80 to nginx. Use a single tuner per public UDP endpoint. An independent preview needs separate Redis, PostgreSQL, application names, recording prefix and receiver destinations. Sharing the live Redis queue can send real listeners to a preview tuner.
 
+### Switching the live tuner
+
+For one standalone tuner, set `TUNER_HANDOFF = "true"` and `HTTPPORT = "8180"`
+in its Fly environment. Use the `bluegreen` deployment strategy and a private
+HTTP check on port 8180 at `/healthz`. Keep a single UDP service with the same
+base port for `UDPMUXPORT`, `internal_port` and `port`. Allow that port and
+the next one through client firewalls.
+
+Run `python3 fly/deploy_tuner.py --check` to preview the port, then
+`./fly/deploy.sh tuner` to deploy. The wrapper reads the live Machine's UDP
+port and builds a temporary configuration for the other port. A direct
+`fly deploy` skips port selection. Fly routes [distinct UDP ports](https://community.fly.io/t/per-port-udp-service-routing-is-now-available/26270)
+to distinct Machines during the overlap. The API and browser learn the port
+from the WebRTC answer.
+
+The replacement binds UDP and subscribes to Redis before passing its check.
+The current tuner keeps taking offers until Fly stops it. On shutdown it
+releases the Redis lease and closes peer connections. Browsers reconnect
+and retune automatically. A crashed tuner's lease expires after three seconds.
+The first switch from a version without a lease waits for its old ten-second
+metrics heartbeat to expire. Use a dedicated Redis deployment for this pair.
+Exercise the transition locally with `node web/tests/handoff.mjs` from the
+repository root with Docker and Playwright installed.
+
 ## Runtime configuration
 
 | Component | Settings |
@@ -180,6 +207,24 @@ Clients send keys in `X-Api-Key`. An unset write key disables its corresponding 
 
 For read-only operational checks from Codex, see [Health MCP](health-mcp.md).
 The optional `/mcp` endpoint uses its own bearer token, `MCP_HEALTH_TOKEN`.
+
+### Recording retention
+
+By default the API keeps recording history indefinitely. To match a bucket
+that expires audio after 90 days, set `RECORDING_RETENTION_DAYS=90` on the
+API or home service. Omit the setting or use `0` to disable pruning.
+
+Enabling this permanently deletes older recording rows, including transcripts,
+speaker metadata and audio links. Back up PostgreSQL first. The cutoff uses UTC
+call time, so delayed uploads can expire before the corresponding object.
+Storage lifecycle rules handle audio files separately. Local audio files,
+talker aliases and summaries are left alone.
+
+The API checks on startup and hourly after each completed pass. One replica at
+a time trims the Redis recording cache and deletes up to 2,000 expired rows
+per database statement, pausing between batches. Check the API logs for
+`Pruning expired recordings` and `Recording retention complete`. PostgreSQL
+can reuse space after vacuuming. The disk volume stays the same size.
 
 ### Share recordings
 

@@ -1,6 +1,7 @@
 use super::*;
 use axum::extract::{Multipart, Query};
 mod cache;
+mod retention;
 use sqlx::{Row, postgres::PgRow};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -158,7 +159,10 @@ pub(super) async fn upload(State(s): State<App>, mut parts: Multipart) -> Result
     Ok(Json(json!({"ok":true})))
 }
 
-pub(super) fn maintain_cache(s: App) {
+pub(super) fn maintain(s: App) {
+    if let Some(age) = s.recording_retention {
+        tokio::spawn(retention::maintain(s.clone(), age));
+    }
     tokio::spawn(cache::maintain(s));
 }
 
@@ -484,11 +488,32 @@ pub(super) async fn page(State(s): State<App>, Query(q): Query<Page>) -> Result 
     Ok(Json(out))
 }
 pub(super) async fn last_seen(State(s): State<App>) -> Result {
-    let values=sqlx::query_scalar::<_,Value>(
-        "SELECT jsonb_build_object('system_id',system_id,'tgid',tgid,'last_seen_ms',
-           greatest(0,(extract(epoch from (now() AT TIME ZONE 'UTC'-max(ts)))*1000)::bigint))
-         FROM recordings WHERE ts>now() AT TIME ZONE 'UTC'-interval '24 hours' GROUP BY system_id,tgid")
-        .fetch_all(&s.db).await?;
+    // Look up a single timestamp per catalog channel using the primary key.
+    // A page load shouldn't have to aggregate a week of recordings.
+    let mut systems = Vec::new();
+    let mut tgids = Vec::new();
+    for system in &s.catalog.systems {
+        for dept in system.departments.values() {
+            for channel in &dept.channels {
+                systems.push(system.id as i32);
+                tgids.push(channel.tgid as i32);
+            }
+        }
+    }
+    let values = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object('system_id',x.sys,'tgid',x.tg,'last_seen_ms',
+           greatest(0,(extract(epoch from (now() AT TIME ZONE 'UTC'-r.ts))*1000)::bigint))
+         FROM unnest($1::int[], $2::int[]) x(sys,tg)
+         CROSS JOIN LATERAL (
+           SELECT ts FROM recordings
+           WHERE system_id=x.sys AND tgid=x.tg AND ts >= (now() AT TIME ZONE 'UTC') - interval '168 hours'
+           ORDER BY ts DESC LIMIT 1
+         ) r",
+    )
+    .bind(systems)
+    .bind(tgids)
+    .fetch_all(&s.db)
+    .await?;
     Ok(Json(Value::Array(values)))
 }
 

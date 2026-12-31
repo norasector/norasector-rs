@@ -1,5 +1,7 @@
 //! Optional workers talk to the same HTTP API as other clients. Only the
 //! inference request goes to the configured model host.
+mod radio;
+
 use crate::config::{Catalog, directory, number, optional, setting};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -175,7 +177,7 @@ impl Worker {
         let previous = self.get("/summary").await?;
         let incidents = self.get("/incidents").await?;
         let cutoff = Utc::now() - chrono::Duration::seconds(number("SUMMARIZER_WINDOW", 300)?);
-        let mut results = vec![];
+        let mut pending = vec![];
         let mut groups = self.catalog.region.summary_groups.clone();
         if groups.is_empty() {
             groups.insert(
@@ -216,20 +218,23 @@ impl Worker {
                     self.system
                 ))
                 .await?;
-            let rows = recent
-                .as_array()
-                .context("invalid recordings")?
-                .iter()
-                .rev()
-                .filter_map(|r| {
-                    let t = r["timestamp"].as_str()?.parse::<DateTime<Utc>>().ok()?;
-                    let text = r["transcription"].as_str()?;
-                    let name = names.get(&(r["tgid"].as_u64()? as u32))?;
-                    (t >= cutoff && !text.is_empty())
-                        .then(|| json!({"timestamp":t,"channel":name,"text":text}))
-                })
-                .collect::<Vec<_>>();
-            if rows.len() < 2 {
+            pending.push((group, recent));
+        }
+        // Fetch every group before taking the journal snapshot. Model latency
+        // must not leave later groups with calls newer than the radio evidence.
+        let radio = radio::Journal::load(self.system, cutoff, Utc::now()).await;
+        let mut results = vec![];
+        for (group, recent) in pending {
+            let rows = radio.transcripts(
+                recent.as_array().context("invalid recordings")?,
+                &names,
+                cutoff,
+            );
+            if rows.len() < 2
+                && !rows
+                    .iter()
+                    .any(|r| r["radio"]["priority_broadcast"] == true)
+            {
                 continue;
             }
             let prior = previous
@@ -240,7 +245,7 @@ impl Worker {
             if group == "seattle" {
                 input["incidents"] = incidents.clone();
             }
-            let prompt = self
+            let mut prompt = self
                 .prompt
                 .lines()
                 .filter_map(|line| {
@@ -252,6 +257,11 @@ impl Worker {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let marked = rows.iter().filter(|r| r.get("radio").is_some()).count();
+            if marked != 0 {
+                tracing::info!(%group, marked, calls = rows.len(), "Blotter radio context");
+                prompt.push_str(radio::GUIDANCE);
+            }
             let answer = self.generate(&prompt, &input).await?;
             results.push(json!({"system_id":self.system,"group_name":group,"summary":answer,"transcription_count":rows.len(),
                 "window_start":rows[0]["timestamp"],"window_end":rows.last().unwrap()["timestamp"],"created_at":Utc::now()}));
