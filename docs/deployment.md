@@ -178,6 +178,9 @@ Give the API and tuner the same catalog, and all services the same Redis. Assign
 
 Clients send keys in `X-Api-Key`. An unset write key disables its corresponding writes. Use distinct random keys. Uploads and transcription delivery use `RECORDING_KEY`. Talker review, alias changes and transcription backfill use `ADMIN_KEY`. A summary writer can use either. Reads are public by default. `READ_KEY` provides compatibility with a deployed client using `VITE_API_KEY`. Such a key is visible in a public bundle. The catalog, health, static media, ice servers and several map endpoints remain public. Put a private installation behind access controls if needed.
 
+For read-only operational checks from Codex, see [Health MCP](health-mcp.md).
+The optional `/mcp` endpoint uses its own bearer token, `MCP_HEALTH_TOKEN`.
+
 ### Share recordings
 
 For an internet deployment, set `READ_KEY` for browser clients, `CACHE_KEYS` for integrations and `HISTORY_KEYS` for trusted archive readers. Use a different random value for each key. Generate one with `openssl rand -hex 32`. Both lists accept comma-separated keys. Remove a key and restart the API to revoke it. Only the browser key goes into the web build as `VITE_API_KEY`. Anyone using the website can see that key.

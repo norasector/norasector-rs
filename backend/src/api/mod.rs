@@ -1,3 +1,4 @@
+mod mcp;
 mod recordings;
 mod signaling;
 mod storage;
@@ -148,7 +149,8 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
         history: reader_keys("HISTORY_KEYS"),
         recording: optional("RECORDING_KEY"),
     };
-    let configured: Vec<_> = [&keys.admin, &keys.read, &keys.recording]
+    let mcp_token = optional("MCP_HEALTH_TOKEN");
+    let configured: Vec<_> = [&keys.admin, &keys.read, &keys.recording, &mcp_token]
         .into_iter()
         .flatten()
         .chain(&keys.cache)
@@ -225,6 +227,8 @@ pub async fn run(bus: Bus, catalog: Arc<Catalog>) -> anyhow::Result<()> {
         .layer(CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .with_state(state.clone());
+    // MCP has a separate bearer token and must not inherit browser CORS.
+    let router = mcp::mount(router, &state, mcp_token)?;
     let port = number("HTTPPORT", 8090u16)?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     let _feeds = crate::workers::start_feeds(&state.bus, &state.catalog)?;
